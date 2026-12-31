@@ -160,19 +160,11 @@ impl Storage {
                     );
                     continue;
                 }
-                let vec_f32: Vec<f32> = vec.iter().map(|v| *v as f32).collect();
-                let vec_bytes = unsafe {
-                    std::slice::from_raw_parts(vec_f32.as_ptr() as *const u8, vec_f32.len() * 4)
-                };
-
-                let _ = worker_backend.with_writer(|conn| {
-                    // Upsert vector into vec_data table
-                    conn.execute(
-                        "INSERT OR REPLACE INTO vec_data(uid, embedding) VALUES (?1, ?2)",
-                        rusqlite::params![uid as i64, vec_bytes],
-                    )?;
-                    Ok(())
-                });
+                if let Err(e) = worker_backend
+                    .write_batch(|conn| Self::write_vector_on_conn(conn, uid, &vec))
+                {
+                    error!(uid = uid, error = %e, "Storage: failed to write vector");
+                }
             }
             dbg_println!("Storage: Vector Background Worker Stopped");
         });
@@ -803,6 +795,24 @@ impl Storage {
         self.vector_tx
             .send((db_name.to_string(), uid, vector))
             .map_err(|e| anyhow::anyhow!("Failed to send vector to worker: {}", e))?;
+        Ok(())
+    }
+
+    /// Store `uid`'s vector, replacing any existing one.
+    pub(crate) fn write_vector_on_conn(
+        conn: &rusqlite::Connection,
+        uid: u64,
+        vector: &[f64],
+    ) -> anyhow::Result<()> {
+        let bytes: Vec<u8> = vector
+            .iter()
+            .flat_map(|v| (*v as f32).to_ne_bytes())
+            .collect();
+        // vec0 tables do not support `INSERT OR REPLACE`.
+        conn.prepare_cached("DELETE FROM vec_data WHERE uid = ?1")?
+            .execute(rusqlite::params![uid as i64])?;
+        conn.prepare_cached("INSERT INTO vec_data(uid, embedding) VALUES (?1, ?2)")?
+            .execute(rusqlite::params![uid as i64, bytes])?;
         Ok(())
     }
 

@@ -123,9 +123,12 @@ within ~3.5% on every scenario.
 | `search_graphql/text_filter_10pct` | 24.3 ms |
 | `search_graphql/hybrid_k10` | 11.6 ms |
 | `write/create_indexed_at_20k` | 324 µs (8.13 ms before the lookup fix below) |
+| `write/bulk_1000_indexed` (1,000 records per batch) | 99 ms |
 
 Known costs these numbers expose:
 
+- **Text searches without a page size stop at 10,000 matches**, so a count over
+  more matching rows reports 10,000.
 - **Text search with a broad filter** is ~29x slower than the same search
   unfiltered, and gets slower as the filter matches more rows.
 - **Indexing a trigram field** still scans the whole FTS table once per write to

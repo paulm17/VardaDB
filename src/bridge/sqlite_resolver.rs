@@ -841,32 +841,38 @@ impl SqliteResolver {
         text: &str,
         strategy: &str,
     ) -> Result<(), String> {
-        let (table, _) = Self::fts_route(strategy);
-        let scope_table = Self::fts_scope_route(strategy);
-        let index_field = Self::fts_index_field(field, strategy);
-
         // One transaction: `fts_rowids` relies on source and mirror agreeing.
         let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
         backend
             .write_batch(|conn| {
+                let index_field = Self::fts_index_field(field, strategy);
                 Self::delete_fts_rows(conn, strategy, uid, &index_field)?;
-                let rowid = conn
-                    .prepare_cached(&format!(
-                        "INSERT INTO {table}(uid, field, text_content) VALUES (?1, ?2, ?3)"
-                    ))?
-                    .insert(rusqlite::params![uid as i64, index_field, text])?;
-                conn.prepare_cached(&format!(
-                    "INSERT OR REPLACE INTO {scope_table}(rowid, uid, field, text_content) VALUES (?1, ?2, ?3, ?4)"
-                ))?
-                .execute(rusqlite::params![
-                    rowid,
-                    format!("u{}", uid),
-                    index_field,
-                    text
-                ])?;
-                Ok(())
+                Self::insert_fts_row(conn, strategy, uid, &index_field, text)
             })
             .map_err(|e| e.to_string())
+    }
+
+    /// Insert `uid`'s text into the source FTS table and its scoped mirror.
+    /// Any previous rows must already have been removed.
+    fn insert_fts_row(
+        conn: &rusqlite::Connection,
+        strategy: &str,
+        uid: u64,
+        index_field: &str,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        let (table, _) = Self::fts_route(strategy);
+        let scope_table = Self::fts_scope_route(strategy);
+        let rowid = conn
+            .prepare_cached(&format!(
+                "INSERT INTO {table}(uid, field, text_content) VALUES (?1, ?2, ?3)"
+            ))?
+            .insert(rusqlite::params![uid as i64, index_field, text])?;
+        conn.prepare_cached(&format!(
+            "INSERT OR REPLACE INTO {scope_table}(rowid, uid, field, text_content) VALUES (?1, ?2, ?3, ?4)"
+        ))?
+        .execute(rusqlite::params![rowid, format!("u{}", uid), index_field, text])?;
+        Ok(())
     }
 
     fn remove_term_index(
@@ -1980,6 +1986,8 @@ impl SqliteResolver {
         let ts_bytes = ts.to_bytes();
 
         let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
+        let vector_dims = backend.vector_dims();
+        let exists_sql = format!("SELECT 1 FROM {} WHERE key = ?1", main_clone.name());
         backend
             .write_batch(|conn| {
                 // Log metadata for debugging
@@ -2008,6 +2016,12 @@ impl SqliteResolver {
                         serde_json::to_vec(&serde_json::Value::String(record.type_name.clone()))
                             .map_err(|e| anyhow::anyhow!(e))?;
                     let type_data_key = Codec::encode_data_key(uid, "_type");
+                    // Only a re-imported record can have search rows to
+                    // replace. Looking for them makes FTS5 flush its pending
+                    // writes, so skip it for new records.
+                    let is_existing = conn
+                        .prepare_cached(&exists_sql)?
+                        .exists(rusqlite::params![type_data_key])?;
                     let mut type_buf = Vec::with_capacity(16 + type_val.len());
                     type_buf.extend_from_slice(&ts_bytes);
                     type_buf.extend_from_slice(&type_val);
@@ -2074,8 +2088,17 @@ impl SqliteResolver {
                         }
                     }
 
-                    // @hasInverse edge writing
                     if let Some(meta) = type_metadata.get(&record.type_name) {
+                        Self::batch_index_search_fields(
+                            conn,
+                            record,
+                            uid,
+                            meta,
+                            vector_dims,
+                            is_existing,
+                        )?;
+
+                        // @hasInverse edge writing
                         for info in &meta.inverses {
                             if let Some(val) = record.fields.get(&info.field) {
                                 // Extract target UIDs from the ORIGINAL field value (before normalization)
@@ -2124,6 +2147,57 @@ impl SqliteResolver {
                 Ok(())
             })
             .map_err(|e| e.to_string())
+    }
+
+    /// Write one bulk record's text and vector index rows on the batch's
+    /// transaction, matching what `create_node` and `update_node` index.
+    fn batch_index_search_fields(
+        conn: &rusqlite::Connection,
+        record: &crate::server::bulk_ingest::BulkRecord,
+        uid: u64,
+        meta: &crate::engine::schema::TypeMetadata,
+        vector_dims: usize,
+        is_existing: bool,
+    ) -> anyhow::Result<()> {
+        for (field, strategies) in &meta.search_fields {
+            let Some(value) = record.fields.get(field) else {
+                continue;
+            };
+            for strategy in strategies {
+                let index_field = Self::fts_index_field(field, strategy);
+                if is_existing {
+                    Self::delete_fts_rows(conn, strategy, uid, &index_field)?;
+                }
+                if let serde_json::Value::String(text) = value {
+                    Self::insert_fts_row(conn, strategy, uid, &index_field, text)?;
+                }
+            }
+        }
+
+        let vector: Vec<f64> = meta
+            .vector_config
+            .as_ref()
+            .and_then(|config| record.fields.get(&config.field))
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(|v| v.as_f64()).collect())
+            .unwrap_or_default();
+        if vector.is_empty() {
+            return Ok(());
+        }
+        if vector.len() != vector_dims {
+            // Same outcome as a single create: keep the record, skip the vector.
+            tracing::error!(
+                uid,
+                type_name = %record.type_name,
+                got = vector.len(),
+                expected = vector_dims,
+                "Bulk ingest: vector has the wrong dimensions and was not indexed"
+            );
+            return Ok(());
+        }
+        // Written here rather than queued with `put_vector`: the worker needs
+        // the writer lock this batch holds, so a full queue would deadlock.
+        crate::storage::backend::Storage::write_vector_on_conn(conn, uid, &vector)
     }
 
     /// Helper: extract u64 target UIDs from a JSON field value (string, number, object with id/uid, or array thereof)

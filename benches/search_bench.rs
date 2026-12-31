@@ -20,6 +20,7 @@ use tempfile::TempDir;
 use vardadb::bridge::sqlite_resolver::SqliteResolver;
 use vardadb::engine::resolver::{QueryTypeMetadata, Resolver};
 use vardadb::engine::schema::Schema;
+use vardadb::server::bulk_ingest::BulkRecord;
 use vardadb::storage::backend::Storage;
 use vardadb::storage::sqlite_backend::set_configured_vector_dims;
 
@@ -387,6 +388,31 @@ fn search_benchmark(c: &mut Criterion) {
     let mut g = c.benchmark_group("write");
     g.sample_size(20);
     g.bench_function("create_indexed_at_20k", |b| b.iter(|| create(&text)));
+
+    let records: Vec<BulkRecord> = (0..1_000)
+        .map(|_| BulkRecord {
+            type_name: "Doc".to_string(),
+            uid: None,
+            fields: HashMap::from([
+                ("body".to_string(), format!("bulkcheck {text}").into()),
+                ("status".to_string(), "draft".into()),
+            ]),
+        })
+        .collect();
+    let bulk_load = || {
+        fx.resolver
+            .batch_create_nodes(&records, &fx.schema.type_metadata)
+            .expect("bulk load")
+    };
+    bulk_load();
+    let bulk_marker = filter(&[("body", "alloftext", "bulkcheck")]);
+    assert_eq!(
+        fx.count(&bulk_marker),
+        records.len(),
+        "bulk-loaded text is not searchable"
+    );
+    g.sample_size(10);
+    g.bench_function("bulk_1000_indexed", |b| b.iter(bulk_load));
     g.finish();
 }
 

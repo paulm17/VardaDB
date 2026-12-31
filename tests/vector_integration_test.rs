@@ -107,3 +107,22 @@ fn to_graphql_vector(vector: &[f64]) -> Value {
             .collect(),
     )
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn updating_a_vector_replaces_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path(), Some(1)).unwrap();
+    storage.put_vector("default", 7, unit_vector(0)).unwrap();
+    storage.put_vector("default", 7, unit_vector(1)).unwrap();
+
+    // The worker applies writes in order; wait for the second one.
+    let mut hits = Vec::new();
+    for _ in 0..100 {
+        hits = storage.search_vectors("default", &unit_vector(1), 5).unwrap();
+        if hits == [(7, 0.0)] {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("vector was not replaced: {hits:?}");
+}
