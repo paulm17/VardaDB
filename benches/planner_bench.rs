@@ -32,8 +32,10 @@ use vardadb::storage::backend::Storage;
 const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 const DATA_DIR: &str = "varda_db_data";
 const DB_NAME: &str = "archondb";
-const SDL_PATH: &str =
-    "/Volumes/Data/Users/paul/development/src/github/archon/db_data/archondb_schema.graphql";
+const SDL_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/benches/fixtures/archondb_schema.graphql"
+);
 
 struct Fixture {
     rt: tokio::runtime::Runtime,
@@ -348,15 +350,29 @@ fn criterion_benchmark(c: &mut Criterion) {
     g.finish();
 
     // End-to-end GraphQL nested fetch --------------------------------------
+    const NESTED_QUERY: &str = r#"{ queryBookTranslation(first: 2) { id chapters(first: 1) { id verses(first: 10) { id number } } } }"#;
+    let run_nested = || {
+        fx.rt.block_on(
+            fx.schema
+                .execute_with_resolver(NESTED_QUERY, Box::new(resolver.clone())),
+        )
+    };
+    // Validate once, outside the timed loop, so an erroring or empty query
+    // can never be recorded as a fast result.
+    let check: serde_json::Value =
+        serde_json::from_str(&run_nested()).expect("parse nested query response");
+    assert!(check.get("errors").is_none(), "nested query failed: {check}");
+    let has_verses = check["data"]["queryBookTranslation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|t| t["chapters"].as_array().into_iter().flatten())
+        .any(|ch| ch["verses"].as_array().is_some_and(|v| !v.is_empty()));
+    assert!(has_verses, "nested query returned no verses: {check}");
+
     let mut g = c.benchmark_group("11_graphql_e2e");
     g.bench_function("nested_translation_chapters_verses", |b| {
-        b.iter(|| {
-            let res = fx.rt.block_on(fx.schema.execute_with_resolver(
-                r#"{ queryBookTranslation(first: 2) { id chapters(first: 1) { id } } }"#,
-                Box::new(resolver.clone()),
-            ));
-            res.contains("errors") == false
-        })
+        b.iter(|| run_nested().len())
     });
     g.finish();
 }

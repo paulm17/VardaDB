@@ -20,8 +20,10 @@ use vardadb::storage::backend::Storage;
 const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 const DATA_DIR: &str = "varda_db_data";
 const DB_NAME: &str = "archondb";
-const SDL_PATH: &str =
-    "/Volumes/Data/Users/paul/development/src/github/archon/db_data/archondb_schema.graphql";
+const SDL_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/benches/fixtures/archondb_schema.graphql"
+);
 const WARMUP_RUNS: usize = 2;
 const TIMED_RUNS: usize = 10;
 

@@ -1,0 +1,74 @@
+# Subset of the ArchonDB schema: only the types the benchmarks query.
+
+type Language {
+  id: ID!
+  code: String! @unique @search(by: [term])
+  name: String! @search(by: [term])
+  translations: [Translations] @hasInverse(field: "language")
+}
+
+type Category {
+  id: ID!
+  name: String! @unique @search(by: [term])
+}
+
+type Translations {
+  id: ID!
+  code: String! @unique @search(by: [term])
+  name: String! @search(by: [term])
+  language: Language
+  bookTranslations: [BookTranslation] @hasInverse(field: "translation")
+}
+
+type Book {
+  id: ID!
+  code: String! @unique @search(by: [term])
+  nameEn: String! @search(by: [term, fulltext])
+  nameHe: String
+  nameGr: String
+  bookCorpus: BookCorpus! @search(by: [term])
+  chapters: Int
+  bookTranslations: [BookTranslation] @hasInverse(field: "book")
+}
+
+type BookTranslation {
+  id: ID!
+  book: Book
+  translation: Translations
+  chapters: [Chapter] @hasInverse(field: "bookTranslation")
+}
+
+type Chapter {
+  id: ID!
+  number: Int! @search(by: [int])
+  bookTranslation: BookTranslation
+  verses: [Verse] @hasInverse(field: "chapter")
+}
+
+type Verse {
+  id: ID!
+  number: Int! @search(by: [int])
+  logionNumber: Int @search(by: [int])
+  chunkType: String
+  chapterHeading: String
+  sectionHeading: String
+  paragraphStart: Boolean
+  poetryIndent: Int
+  metadata: String
+  chapter: Chapter
+  chunks: [Chunk] @hasInverse(field: "verses")
+}
+
+type Chunk {
+  id: ID!
+  chunkType: String! @search(by: [term])
+  text: String @search(by: [fulltext])
+  startVerse: Verse
+  endVerse: Verse
+  verses: [Verse] @hasInverse(field: "chunks")
+}
+
+enum BookCorpus {
+  CANONICAL
+  GNOSTIC
+}

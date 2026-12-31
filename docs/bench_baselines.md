@@ -11,7 +11,8 @@ against the production-scale ArchonDB copy in `varda_db_data/archondb.db`
 # capture / refresh the baseline
 cargo bench --bench planner_bench -- --save-baseline main
 
-# compare current tree against baseline (exit code reflects regressions)
+# compare current tree against baseline (read the output: Criterion exits 0
+# even when it reports regressions)
 cargo bench --bench planner_bench -- --baseline main
 
 # single scenario
@@ -19,6 +20,9 @@ cargo bench --bench planner_bench -- 09_count/verses_filtered_pipeline
 ```
 
 HTML reports land in `target/criterion/report/index.html`.
+
+The suite needs `varda_db_data/archondb.db` (git-ignored) and the schema in
+`benches/fixtures/archondb_schema.graphql`; it skips if either is missing.
 
 ## Workload map (spec → scenario)
 
@@ -34,7 +38,7 @@ HTML reports land in `target/criterion/report/index.html`.
 | 8 edge fanout | `08_edge_fetch/chapter_to_verses` | resolve_list inverse-edge fetch (~42 rows avg) |
 | 9 counts | `09_count/*` | prefix fast path vs filtered pipeline (`chapters_filtered_pipeline` uses `number ge 15`) |
 | 10 aggregation | `10_aggregate/sum_chapter_number` | HashAggregateOperator over FullTypeScan |
-| e2e | `11_graphql_e2e/nested_translation_chapters_verses` | GraphQL surface incl. dynamic-schema overhead |
+| e2e | `11_graphql_e2e/nested_translation_chapters_verses` | GraphQL surface incl. dynamic-schema overhead; fetches verses and checks for errors before timing |
 
 Values used in filters are discovered from the live database at setup so every
 scenario hits representative data.
@@ -64,6 +68,30 @@ See `docs/bench_results.md` for the one-shot absolute-timing table captured
 with `examples/archon_bench.rs`; criterion medians from this suite are the
 authoritative regression reference going forward.
 
+## Baseline medians, 2026-12-31
+
+Apple M1 Pro, rustc 1.94.1, load average ~18 (not an idle machine). Saved
+Criterion baselines live in the git-ignored `target/criterion` and are lost on
+`cargo clean`; this table is the durable copy. An immediate shorter rerun
+stayed within ~6.5% on every scenario; `11_graphql_e2e` was changed and
+re-recorded after that rerun, so it was not part of the check in its current form.
+
+| Scenario | Median |
+|---|---:|
+| `01_full_scan/verse_unfiltered` | 9.53 ms |
+| `02_unique_get/book_by_code` | 9.24 µs |
+| `02_unique_get/language_by_code` | 9.27 µs |
+| `03_ordered_scan_first/chapter_number_asc_first10` | 315.6 µs |
+| `04_nested_relation_low/translation_chapters_number_eq` | 667.7 µs |
+| `05_nested_relation_wide/chapter_verses_number_eq` | 13.43 ms |
+| `06_text_search/chunk_text_alloftext` (empty index) | 14.93 µs |
+| `08_edge_fetch/chapter_to_verses` | 11.80 µs |
+| `09_count/chapters_fast_path` | 35.86 µs |
+| `09_count/verses_fast_path` | 1.52 ms |
+| `09_count/chapters_filtered_pipeline` | 1.68 ms |
+| `10_aggregate/sum_chapter_number` | 4.44 ms |
+| `11_graphql_e2e/nested_translation_chapters_verses` | 482.9 µs |
+
 ## Semi-join nested-filter cutover
 
 Nested relation filters are planned as semi-joins: the child subplan (source
@@ -75,7 +103,7 @@ impact vs the pre-semi-join baseline on this dataset:
 | Scenario | Before | After | Δ |
 |---|---:|---:|---|
 | `04_nested_relation_low` | ~1.92 ms | ~705 µs | −63% |
-| `05_nested_relation_wide` | ~45.4 ms | ~14.6 ms | −91% |
+| `05_nested_relation_wide` | ~45.4 ms | ~14.6 ms | −68% |
 
 Soundness: the expansion verifies every child against the full nested map
 (legacy `check_condition` parity) and returns exactly the parents owning a
