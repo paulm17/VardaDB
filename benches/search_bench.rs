@@ -141,8 +141,7 @@ fn build_fixture() -> Fixture {
     }
 
     // Write the same index rows as `SqliteResolver::write_term_index`, but in
-    // one transaction. Its per-row cleanup scans the whole FTS table, so
-    // indexing the corpus one node at a time takes over a minute. That cost is
+    // one transaction to keep setup short. The normal indexing path is
     // measured by `write/create_indexed_at_20k` instead.
     let backend = storage.backends.get(DB).expect("backend").clone();
     backend.wait_for_fts_scope_index().expect("scope index ready");

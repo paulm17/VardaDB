@@ -4,6 +4,7 @@ use tempfile::TempDir;
 use vardadb::bridge::sqlite_resolver::SqliteResolver;
 use vardadb::engine::schema::Schema;
 use vardadb::storage::backend::Storage;
+use vardadb::storage::sqlite_backend::DEFAULT_VECTOR_DIMS;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_vector_deletion_and_dim_check() {
@@ -19,7 +20,7 @@ async fn test_vector_deletion_and_dim_check() {
     let schema = Schema::load_from_sdl(sdl).expect("Failed to load schema");
 
     // 1. Insert Valid Item (Dimension 3)
-    let mut valid_vec = vec![0.0; 384];
+    let mut valid_vec = vec![0.0; DEFAULT_VECTOR_DIMS];
     valid_vec[0] = 1.0;
 
     let mut_create = format!(
@@ -44,7 +45,7 @@ async fn test_vector_deletion_and_dim_check() {
         .to_string();
 
     // 2. Search - Should Find (with retry for async indexing)
-    let mut search_vec = vec![0.0; 384];
+    let mut search_vec = vec![0.0; DEFAULT_VECTOR_DIMS];
     search_vec[0] = 0.99;
 
     let query_search = format!(

@@ -3,6 +3,7 @@ use tempfile::TempDir;
 use vardadb::bridge::sqlite_resolver::SqliteResolver;
 use vardadb::engine::schema::Schema;
 use vardadb::storage::backend::Storage;
+use vardadb::storage::sqlite_backend::DEFAULT_VECTOR_DIMS;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_vector_api_search() {
@@ -10,12 +11,12 @@ async fn test_vector_api_search() {
     let storage = Arc::new(Storage::new(temp_dir.path(), None).unwrap());
 
     // 1. Inject Data: 3 Vectors
-    let mut v1 = vec![0.0; 384];
+    let mut v1 = vec![0.0; DEFAULT_VECTOR_DIMS];
     v1[0] = 1.0;
-    let mut v2 = vec![0.0; 384];
+    let mut v2 = vec![0.0; DEFAULT_VECTOR_DIMS];
     v2[0] = 0.9;
     v2[1] = 0.1;
-    let mut v3 = vec![0.0; 384];
+    let mut v3 = vec![0.0; DEFAULT_VECTOR_DIMS];
     v3[1] = 1.0;
 
     storage.put_vector("default", 100, v1.clone()).unwrap();

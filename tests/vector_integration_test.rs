@@ -4,6 +4,7 @@ use std::sync::Arc;
 use vardadb::bridge::sqlite_resolver::SqliteResolver;
 use vardadb::engine::resolver::{Resolver, VectorConfig};
 use vardadb::storage::backend::Storage;
+use vardadb::storage::sqlite_backend::DEFAULT_VECTOR_DIMS;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_manual_vector_indexing() -> anyhow::Result<()> {
@@ -44,7 +45,7 @@ async fn test_manual_vector_indexing() -> anyhow::Result<()> {
     if let Some(Value::List(vec_vals)) = embedding_val {
         assert_eq!(
             vec_vals.len(),
-            384,
+            DEFAULT_VECTOR_DIMS,
             "Vector should preserve provided dimensions"
         );
     } else {
@@ -88,7 +89,7 @@ async fn test_manual_vector_indexing() -> anyhow::Result<()> {
 }
 
 fn unit_vector(index: usize) -> Vec<f64> {
-    let mut vector = vec![0.0; 384];
+    let mut vector = vec![0.0; DEFAULT_VECTOR_DIMS];
     vector[index] = 1.0;
     vector
 }

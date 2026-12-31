@@ -759,6 +759,81 @@ impl SqliteResolver {
         }
     }
 
+    /// Rowids of the FTS rows holding `uid`'s text for `index_field`.
+    ///
+    /// `uid` is `UNINDEXED` in the source FTS tables, so filtering on it scans
+    /// the whole table. The scoped mirror shares rowids with its source and
+    /// does index `uid`, so use that once its migration is complete. Until
+    /// then legacy rows may be missing from the mirror and only a scan is safe.
+    ///
+    /// Trigram always scans: its tokenizer cannot match UIDs shorter than
+    /// three characters and gains little on long ones.
+    fn fts_rowids(
+        conn: &rusqlite::Connection,
+        strategy: &str,
+        uid: u64,
+        index_field: &str,
+    ) -> anyhow::Result<Vec<i64>> {
+        use rusqlite::OptionalExtension;
+
+        let (table, _) = Self::fts_route(strategy);
+        let mirror_complete = strategy != "trigram"
+            && conn
+                .prepare_cached(
+                    "SELECT complete FROM fts_scope_index_migrations WHERE source_table = ?1",
+                )?
+                .query_row(rusqlite::params![table], |row| row.get::<_, bool>(0))
+                .optional()?
+                .unwrap_or(false);
+
+        let rowids = if mirror_complete {
+            let scope_table = Self::fts_scope_route(strategy);
+            let uid_token = format!("u{}", uid);
+            conn.prepare_cached(&format!(
+                "SELECT rowid FROM {scope_table} \
+                 WHERE {scope_table} MATCH ?1 AND uid = ?2 AND field = ?3"
+            ))?
+            .query_map(
+                rusqlite::params![format!("uid:\"{uid_token}\""), uid_token, index_field],
+                |row| row.get(0),
+            )?
+            .collect::<Result<Vec<i64>, _>>()?
+        } else {
+            conn.prepare_cached(&format!(
+                "SELECT rowid FROM {table} WHERE uid = ?1 AND field = ?2"
+            ))?
+            .query_map(rusqlite::params![uid as i64, index_field], |row| row.get(0))?
+            .collect::<Result<Vec<i64>, _>>()?
+        };
+        Ok(rowids)
+    }
+
+    /// Delete every source and mirror FTS row for `uid`'s `index_field`.
+    fn delete_fts_rows(
+        conn: &rusqlite::Connection,
+        strategy: &str,
+        uid: u64,
+        index_field: &str,
+    ) -> anyhow::Result<()> {
+        let (table, _) = Self::fts_route(strategy);
+        let scope_table = Self::fts_scope_route(strategy);
+        for rowid in Self::fts_rowids(conn, strategy, uid, index_field)? {
+            for target in [table, scope_table] {
+                conn.prepare_cached(&format!("DELETE FROM {target} WHERE rowid = ?1"))?
+                    .execute(rusqlite::params![rowid])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fts_index_field(field: &str, strategy: &str) -> String {
+        if Self::fts_route(strategy).1 {
+            field.to_string()
+        } else {
+            format!("{}.{}", field, strategy)
+        }
+    }
+
     fn write_term_index(
         &self,
         uid: u64,
@@ -766,55 +841,32 @@ impl SqliteResolver {
         text: &str,
         strategy: &str,
     ) -> Result<(), String> {
-        let (table, plain) = Self::fts_route(strategy);
-        let index_field = if plain {
-            field.to_string()
-        } else {
-            format!("{}.{}", field, strategy)
-        };
-        let uid_i64 = uid as i64;
-        let sql_del = format!("DELETE FROM {} WHERE uid = ?1 AND field = ?2", table);
-        let sql_ins = format!(
-            "INSERT INTO {}(uid, field, text_content) VALUES (?1, ?2, ?3)",
-            table
-        );
+        let (table, _) = Self::fts_route(strategy);
         let scope_table = Self::fts_scope_route(strategy);
+        let index_field = Self::fts_index_field(field, strategy);
 
+        // One transaction: `fts_rowids` relies on source and mirror agreeing.
         let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
         backend
-            .with_writer(|conn| {
-                let old_rowids = {
-                    let mut stmt = conn.prepare(&format!(
-                        "SELECT rowid FROM {table} WHERE uid = ?1 AND field = ?2"
-                    ))?;
-                    let rows = stmt
-                        .query_map(rusqlite::params![uid_i64, index_field], |row| row.get(0))?
-                        .collect::<Result<Vec<i64>, _>>()?;
-                    rows
-                };
-                conn.execute(&sql_del, rusqlite::params![uid_i64, index_field])?;
-                for rowid in old_rowids {
-                    conn.execute(
-                        &format!("DELETE FROM {scope_table} WHERE rowid = ?1"),
-                        rusqlite::params![rowid],
-                    )?;
-                }
-                conn.execute(&sql_ins, rusqlite::params![uid_i64, index_field, text])?;
-                let rowid: i64 = conn.query_row(
-                    &format!("SELECT rowid FROM {table} WHERE uid = ?1 AND field = ?2"),
-                    rusqlite::params![uid_i64, index_field],
-                    |row| row.get(0),
-                )?;
-                conn.execute(
-                    &format!(
-                        "INSERT OR REPLACE INTO {scope_table}(rowid, uid, field, text_content) VALUES (?1, ?2, ?3, ?4)"
-                    ),
-                    rusqlite::params![rowid, format!("u{}", uid), index_field, text],
-                )?;
+            .write_batch(|conn| {
+                Self::delete_fts_rows(conn, strategy, uid, &index_field)?;
+                let rowid = conn
+                    .prepare_cached(&format!(
+                        "INSERT INTO {table}(uid, field, text_content) VALUES (?1, ?2, ?3)"
+                    ))?
+                    .insert(rusqlite::params![uid as i64, index_field, text])?;
+                conn.prepare_cached(&format!(
+                    "INSERT OR REPLACE INTO {scope_table}(rowid, uid, field, text_content) VALUES (?1, ?2, ?3, ?4)"
+                ))?
+                .execute(rusqlite::params![
+                    rowid,
+                    format!("u{}", uid),
+                    index_field,
+                    text
+                ])?;
                 Ok(())
             })
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map_err(|e| e.to_string())
     }
 
     fn remove_term_index(
@@ -824,38 +876,11 @@ impl SqliteResolver {
         _text: &str,
         strategy: &str,
     ) -> Result<(), String> {
-        let (table, plain) = Self::fts_route(strategy);
-        let index_field = if plain {
-            field.to_string()
-        } else {
-            format!("{}.{}", field, strategy)
-        };
-        let uid_i64 = uid as i64;
-        let sql_del = format!("DELETE FROM {} WHERE uid = ?1 AND field = ?2", table);
-        let scope_table = Self::fts_scope_route(strategy);
+        let index_field = Self::fts_index_field(field, strategy);
         let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
         backend
-            .with_writer(|conn| {
-                let old_rowids = {
-                    let mut stmt = conn.prepare(&format!(
-                        "SELECT rowid FROM {table} WHERE uid = ?1 AND field = ?2"
-                    ))?;
-                    let rows = stmt
-                        .query_map(rusqlite::params![uid_i64, index_field], |row| row.get(0))?
-                        .collect::<Result<Vec<i64>, _>>()?;
-                    rows
-                };
-                conn.execute(&sql_del, rusqlite::params![uid_i64, index_field])?;
-                for rowid in old_rowids {
-                    conn.execute(
-                        &format!("DELETE FROM {scope_table} WHERE rowid = ?1"),
-                        rusqlite::params![rowid],
-                    )?;
-                }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .write_batch(|conn| Self::delete_fts_rows(conn, strategy, uid, &index_field))
+            .map_err(|e| e.to_string())
     }
 
     // Ranked Search (BM25)

@@ -1726,8 +1726,15 @@ mod tests {
         );
     }
 
+    /// Vector dims are process-wide, so tests that change them must not overlap.
+    fn lock_vector_dims() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn test_effective_vector_dims_defaults_and_override() {
+        let _dims = lock_vector_dims();
         // Without configuration or env var the default applies.
         let saved = configured_vector_dims();
         std::env::remove_var("VARDADB_VECTOR_DIMS");
@@ -1747,6 +1754,7 @@ mod tests {
 
     #[test]
     fn test_native_search_tables_use_1024_dims_by_default() {
+        let _dims = lock_vector_dims();
         let saved = configured_vector_dims();
         let saved_env = std::env::var("VARDADB_VECTOR_DIMS").ok();
         CONFIGURED_VECTOR_DIMS.store(0, Ordering::SeqCst);
@@ -1779,6 +1787,7 @@ mod tests {
 
     #[test]
     fn test_native_search_tables_report_existing_dims() {
+        let _dims = lock_vector_dims();
         let dir = tempdir().unwrap();
         let backend = SqliteBackend::new(dir.path().join("dims.db")).unwrap();
         set_configured_vector_dims(512);

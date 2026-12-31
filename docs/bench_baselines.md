@@ -122,15 +122,15 @@ within ~3.5% on every scenario.
 | `hybrid/rare_k10` | 11.3 ms |
 | `search_graphql/text_filter_10pct` | 24.3 ms |
 | `search_graphql/hybrid_k10` | 11.6 ms |
-| `write/create_indexed_at_20k` | 8.13 ms |
+| `write/create_indexed_at_20k` | 324 µs (8.13 ms before the lookup fix below) |
 
 Known costs these numbers expose:
 
 - **Text search with a broad filter** is ~29x slower than the same search
   unfiltered, and gets slower as the filter matches more rows.
-- **Indexing a text field** looks up old rows by `uid`, which is `UNINDEXED` in
-  the FTS tables, so each write scans the whole table (three times per indexed
-  field and strategy) and slows down as the table grows.
+- **Indexing a trigram field** still scans the whole FTS table once per write to
+  find old rows by `uid`. `term` and `fulltext` fields look them up through the
+  `fts_scope_*` tables instead, once that migration is complete.
 
 ## Semi-join nested-filter cutover
 

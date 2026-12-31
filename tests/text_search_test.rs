@@ -754,3 +754,84 @@ async fn text_search_scopes_inverse_relation_constraints_before_pagination() {
         "inverse relation candidate must be applied before text pagination: {json}"
     );
 }
+
+/// Replacing and deleting text must leave no stale index rows behind, for
+/// every strategy, whether or not the scoped mirror has finished migrating.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_index_rewrites_leave_no_stale_rows() {
+    use vardadb::engine::resolver::Resolver;
+
+    const TABLES: [(&str, &str); 3] = [
+        ("fts_data", "fts_scope_data"),
+        ("fts_term_data", "fts_scope_term_data"),
+        ("fts_trigram_data", "fts_scope_trigram_data"),
+    ];
+
+    for mirror_complete in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+        let backend = storage.backends.get("default").unwrap().clone();
+        backend.wait_for_fts_scope_index().unwrap();
+        let resolver = SqliteResolver::new(storage.clone(), "default");
+        let search_fields = std::collections::HashMap::from([(
+            "title".to_string(),
+            vec!["fulltext".to_string(), "term".to_string(), "trigram".to_string()],
+        )]);
+        let title = |text: &str| {
+            std::collections::HashMap::from([(
+                "title".to_string(),
+                async_graphql::Value::String(text.to_string()),
+            )])
+        };
+        let texts = |table: &str| -> Vec<String> {
+            let conn = backend.get_reader().unwrap();
+            let rows = conn
+                .prepare(&format!("SELECT text_content FROM {table} ORDER BY text_content"))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<String>, _>>()
+                .unwrap();
+            backend.return_reader(conn);
+            rows
+        };
+
+        let uid = resolver
+            .create_node("Post", title("original"), &[], &[], &search_fields, None)
+            .unwrap();
+        resolver
+            .create_node("Post", title("untouched"), &[], &[], &search_fields, None)
+            .unwrap();
+
+        if !mirror_complete {
+            // A legacy database part-way through migration: the source rows
+            // exist but have not been copied to the mirror yet.
+            backend
+                .with_writer(|conn| {
+                    conn.execute("UPDATE fts_scope_index_migrations SET complete = 0", [])?;
+                    for (_, mirror) in TABLES {
+                        conn.execute(&format!("DELETE FROM {mirror}"), [])?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        resolver
+            .update_node("Post", uid, title("fresh"), &[], &[], &search_fields, None)
+            .unwrap();
+        for (source, mirror) in TABLES {
+            assert_eq!(
+                texts(source),
+                ["fresh", "untouched"],
+                "{source}, mirror_complete={mirror_complete}"
+            );
+            let expected: &[&str] = if mirror_complete {
+                &["fresh", "untouched"]
+            } else {
+                &["fresh"]
+            };
+            assert_eq!(texts(mirror), expected, "{mirror}");
+        }
+    }
+}

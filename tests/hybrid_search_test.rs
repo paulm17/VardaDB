@@ -6,6 +6,7 @@ use vardadb::bridge::sqlite_resolver::SqliteResolver;
 use vardadb::engine::resolver::{InverseInfo, Resolver};
 use vardadb::engine::schema::Schema;
 use vardadb::storage::backend::Storage;
+use vardadb::storage::sqlite_backend::DEFAULT_VECTOR_DIMS;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_hybrid_search() {
@@ -30,8 +31,8 @@ async fn test_hybrid_search() {
     let empty_inverses: Vec<InverseInfo> = vec![];
 
     // 2. Inject Data
-    // Doc 1: "Rust Database" + Vector [1.0, 0.0] padded to 384
-    let mut vec1 = vec![0.0; 384];
+    // Doc 1: "Rust Database" + Vector [1.0, 0.0] padded to the default dims
+    let mut vec1 = vec![0.0; DEFAULT_VECTOR_DIMS];
     vec1[0] = 1.0;
     let mut fields1 = std::collections::HashMap::new();
     fields1.insert(
@@ -51,7 +52,7 @@ async fn test_hybrid_search() {
     storage.put_vector("default", uid1, vec1.clone()).unwrap();
 
     // Doc 2: "Python Script" + Vector [0.0, 1.0] padded
-    let mut vec2 = vec![0.0; 384];
+    let mut vec2 = vec![0.0; DEFAULT_VECTOR_DIMS];
     vec2[1] = 1.0;
     let mut fields2 = std::collections::HashMap::new();
     fields2.insert(
@@ -71,7 +72,7 @@ async fn test_hybrid_search() {
     storage.put_vector("default", uid2, vec2).unwrap();
 
     // Doc 3: "Rust Script" + Vector [0.9, 0.1] padded
-    let mut vec3 = vec![0.0; 384];
+    let mut vec3 = vec![0.0; DEFAULT_VECTOR_DIMS];
     vec3[0] = 0.9;
     vec3[1] = 0.1;
     let mut fields3 = std::collections::HashMap::new();

@@ -4,6 +4,7 @@ use tempfile::TempDir;
 use vardadb::bridge::sqlite_resolver::SqliteResolver;
 use vardadb::engine::schema::Schema;
 use vardadb::storage::backend::Storage;
+use vardadb::storage::sqlite_backend::DEFAULT_VECTOR_DIMS;
 
 #[tokio::test(flavor = "multi_thread")]
 // #[ignore = "ignore for now"]
@@ -42,9 +43,9 @@ async fn test_multi_vector_satellite_pattern() {
     // Note: To create TitleVec with a vector, we need to pass embedding data.
     // And for `content_vec` too.
 
-    let mut title_vec_input = vec![0.0; 384];
+    let mut title_vec_input = vec![0.0; DEFAULT_VECTOR_DIMS];
     title_vec_input[0] = 1.0;
-    let mut content_vec_input = vec![0.0; 384];
+    let mut content_vec_input = vec![0.0; DEFAULT_VECTOR_DIMS];
     content_vec_input[1] = 1.0;
 
     let mut_create = format!(
@@ -135,7 +136,7 @@ async fn test_multi_vector_satellite_pattern() {
 
     // This test will verify exactly that behavior.
 
-    let mut title_search_query = vec![0.0; 384];
+    let mut title_search_query = vec![0.0; DEFAULT_VECTOR_DIMS];
     title_search_query[0] = 0.99;
     title_search_query[1] = 0.01;
 
@@ -188,7 +189,7 @@ async fn test_multi_vector_satellite_pattern() {
     assert_eq!(title, "Multi-Vector Guide");
 
     // 4. Search by Content Vector ([0.0, 1.0, 0.0])
-    let mut content_search_query = vec![0.0; 384];
+    let mut content_search_query = vec![0.0; DEFAULT_VECTOR_DIMS];
     content_search_query[0] = 0.01;
     content_search_query[1] = 0.99;
 
