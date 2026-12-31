@@ -303,6 +303,17 @@ pub trait PlannerPredicatePushdown {
         type_name: &str,
         predicate: &FilterPredicate,
     ) -> anyhow::Result<Option<Vec<EntityId>>>;
+
+    /// Cheap count of the rows matching `predicate`, stopping at `cap`.
+    /// `None` when it cannot be known without running the predicate.
+    fn count_candidates_capped(
+        &self,
+        _type_name: &str,
+        _predicate: &FilterPredicate,
+        _cap: usize,
+    ) -> Option<usize> {
+        None
+    }
 }
 
 /// Zero-drift bridge to the legacy residual-condition evaluator

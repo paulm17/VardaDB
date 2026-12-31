@@ -1282,6 +1282,45 @@ impl SqliteTable {
             .collect()
     }
 
+    /// How many rows have `field = target`, counted in the order index and
+    /// stopping at `cap`. Reads no row data. `None` when the index has no
+    /// entry for the value, which does not prove that no row matches.
+    pub fn count_field_eq_capped(
+        &self,
+        type_name: &str,
+        field_name: &str,
+        target: &rusqlite::types::Value,
+        cap: usize,
+    ) -> Option<usize> {
+        use crate::storage::codec::Codec;
+
+        let cache_key = FilterCacheKey::new(type_name, field_name, "=", target);
+        if let Some(cached) = self.filter_cache.lock().unwrap().peek(&cache_key) {
+            return (!cached.is_empty()).then(|| cached.len().min(cap));
+        }
+
+        let mut lower = Codec::encode_order_index_prefix(type_name, field_name, false);
+        lower.extend_from_slice(&Self::sqlite_value_to_order_index_bytes(target)?);
+        let mut upper = lower.clone();
+        lower.push(0x00);
+        upper.push(0x01);
+
+        let conn = self.backend.get_reader().ok()?;
+        let count = conn
+            .prepare_cached(&format!(
+                "SELECT count(*) FROM (SELECT 1 FROM \"{}\" WHERE key >= ?1 AND key < ?2 LIMIT ?3)",
+                self.name
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_row(params![lower, upper, cap as i64], |row| row.get::<_, i64>(0))
+            });
+        self.backend.return_reader(conn);
+        match count {
+            Ok(n) if n > 0 => Some(n as usize),
+            _ => None,
+        }
+    }
+
     /// Range scan using the 0x09 ascending order index.
     ///
     /// All ascending entries for (type, field) live in the key range:

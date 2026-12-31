@@ -20,6 +20,7 @@ use crate::query_planner::ir::{
     CursorValue, EntityId, FilterOp, FilterPredicate, QueryValue, SortDirection,
 };
 use crate::query_planner::lower_filter_map;
+use crate::query_planner::operators::filter::eval_predicate;
 use crate::query_planner::operators::{
     CardinalityHint, ExecContext, ExecOperator, FilterOperator, FlowResult, OperatorKind,
     OperatorStat, OutputOrdering, PlannerError, RowBatch,
@@ -166,6 +167,9 @@ impl ExecOperator for PredicatePushdownSource {
     }
     fn children(&self) -> Vec<&dyn ExecOperator> {
         vec![]
+    }
+    fn row_predicate(&self) -> Option<(&str, &FilterPredicate)> {
+        Some((&self.type_name, &self.predicate))
     }
     fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
         let start = std::time::Instant::now();
@@ -782,6 +786,40 @@ pub struct IntersectionSources {
 }
 
 impl IntersectionSources {
+    /// Checking one row costs about as much as listing this many matches.
+    const ROW_CHECK_COST: usize = 16;
+    /// Predicates with fewer matches than this are always just listed.
+    const MIN_COUNT_CAP: usize = 1_000;
+    /// How far to count when there are no rows to compare with yet.
+    const FIRST_COUNT_CAP: usize = 100_000;
+
+    /// Runs a source and returns its uids, ascending and unique.
+    fn list(source: &dyn ExecOperator, ctx: &mut ExecContext) -> FlowResult<Vec<u64>> {
+        source.execute(ctx).map_rows(|batches| {
+            let mut uids: Vec<u64> = batches
+                .iter()
+                .flat_map(|b| b.0.iter().map(|e| e.uid))
+                .collect();
+            uids.sort_unstable();
+            uids.dedup();
+            uids
+        })
+    }
+
+    /// Both inputs must be ascending and unique, as [`Self::list`] returns.
+    fn intersect(acc: Option<Vec<u64>>, uids: Vec<u64>) -> Vec<u64> {
+        let Some(acc) = acc else {
+            return uids;
+        };
+        let (mut small, large) = if acc.len() <= uids.len() {
+            (acc, uids)
+        } else {
+            (uids, acc)
+        };
+        small.retain(|uid| large.binary_search(uid).is_ok());
+        small
+    }
+
     /// Tightest child bound wins (result is a subset of every input).
     fn tightest(hints: impl IntoIterator<Item = CardinalityHint>) -> CardinalityHint {
         hints
@@ -817,33 +855,74 @@ impl ExecOperator for IntersectionSources {
     fn children(&self) -> Vec<&dyn ExecOperator> {
         self.sources.iter().map(|s| s.as_ref()).collect()
     }
+    /// Lists the narrow sources and intersects them. A predicate matching far
+    /// more rows than are still in play (say, a flag set on every row) is
+    /// checked on those rows instead of listing all of its matches.
     fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
         let start = std::time::Instant::now();
         let mut pulled = 0usize;
-        let mut acc: Option<std::collections::HashSet<u64>> = None;
-        for source in &self.sources {
-            match source.execute(ctx) {
-                FlowResult::Rows(batches) => {
-                    let set: std::collections::HashSet<u64> = batches
-                        .iter()
-                        .flat_map(|b| b.0.iter().map(|e| e.uid))
-                        .collect();
-                    pulled += set.len();
-                    acc = Some(match acc {
-                        None => set,
-                        Some(prev) => prev.intersection(&set).copied().collect(),
-                    });
+        let mut acc: Option<Vec<u64>> = None;
+
+        // Sources that are not plain predicates have to run anyway, and their
+        // results tell how selective the predicates need to be.
+        let (predicates, others): (Vec<_>, Vec<_>) = self
+            .sources
+            .iter()
+            .partition(|source| source.row_predicate().is_some());
+        for source in others {
+            match Self::list(source.as_ref(), ctx) {
+                FlowResult::Rows(uids) => {
+                    pulled += uids.len();
+                    acc = Some(Self::intersect(acc, uids));
                 }
                 FlowResult::Continue => continue,
                 other => return other.map_rows(|_| Vec::new()),
             }
         }
-        let mut uids: Vec<EntityId> = acc
+
+        // Smallest first; unknown sizes are listed as before.
+        let cap = acc.as_ref().map_or(Self::FIRST_COUNT_CAP, |rows| {
+            (rows.len() * Self::ROW_CHECK_COST).max(Self::MIN_COUNT_CAP)
+        });
+        let mut predicates: Vec<(usize, &Box<dyn ExecOperator>)> = predicates
+            .into_iter()
+            .map(|source| {
+                let count = source
+                    .row_predicate()
+                    .and_then(|(ty, pred)| ctx.runtime.count_candidates_capped(ty, pred, cap));
+                (count.unwrap_or(0), source)
+            })
+            .collect();
+        predicates.sort_by_key(|(count, _)| *count);
+
+        let mut checked = 0usize;
+        for (count, source) in predicates {
+            if let (Some(rows), Some((_, pred))) = (&mut acc, source.row_predicate()) {
+                if rows.is_empty() {
+                    break;
+                }
+                if count >= (rows.len() * Self::ROW_CHECK_COST).max(Self::MIN_COUNT_CAP) {
+                    let field = pred.path.single();
+                    rows.retain(|uid| eval_predicate(ctx, *uid, pred.op, &pred.value, field));
+                    checked += 1;
+                    continue;
+                }
+            }
+            match Self::list(source.as_ref(), ctx) {
+                FlowResult::Rows(uids) => {
+                    pulled += uids.len();
+                    acc = Some(Self::intersect(acc, uids));
+                }
+                FlowResult::Continue => continue,
+                other => return other.map_rows(|_| Vec::new()),
+            }
+        }
+
+        let uids: Vec<EntityId> = acc
             .unwrap_or_default()
             .into_iter()
             .map(EntityId::from)
             .collect();
-        uids.sort_by_key(|id| id.uid);
         let out = vec![RowBatch(uids)];
         let n = out[0].len();
         ctx.explain.record(OperatorStat {
@@ -852,7 +931,11 @@ impl ExecOperator for IntersectionSources {
             rows_in: pulled,
             rows_out: n,
             elapsed_us: start.elapsed().as_micros() as u64,
-            notes: vec![],
+            notes: if checked > 0 {
+                vec![format!("{checked} broad predicates checked per row")]
+            } else {
+                vec![]
+            },
         });
         FlowResult::Rows(out)
     }

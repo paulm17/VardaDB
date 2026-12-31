@@ -184,7 +184,7 @@ fn eval_compiled(ctx: &ExecContext, uid: u64, filter: &CompiledFilter) -> bool {
     }
 }
 
-fn eval_predicate(
+pub(super) fn eval_predicate(
     ctx: &ExecContext,
     uid: u64,
     op: FilterOp,

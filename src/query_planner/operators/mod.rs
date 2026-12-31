@@ -24,7 +24,7 @@
 //! - access-mode / cardinality / ordering must be declared per operator
 //! - sort elimination happens via [`OutputOrdering`] declarations
 
-use crate::query_planner::ir::{EntityId, OrderKey, SortDirection};
+use crate::query_planner::ir::{EntityId, FilterPredicate, OrderKey, SortDirection};
 use crate::query_planner::traits::PlannerRuntime;
 
 pub mod aggregate;
@@ -412,6 +412,12 @@ pub trait ExecOperator {
     /// that need per-batch processing should iterate the child batches rather
     /// than concatenating eagerly, to preserve the streaming seams.
     fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>>;
+
+    /// The type and predicate when this source is one scalar predicate, which
+    /// can be checked on single rows instead of listing every match.
+    fn row_predicate(&self) -> Option<(&str, &FilterPredicate)> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -60,7 +60,7 @@ impl MlxEngine {
             )
         })?;
 
-        if let Err(e) = wait_for_mlx_server(config.port) {
+        if let Err(e) = wait_for_mlx_server(config.port, &mut child) {
             cleanup_process(&mut child, &config_path);
             return Err(e.into());
         }
@@ -307,12 +307,17 @@ fn write_mlx_server_config(config: &LLMConfig, bind: &str, server_path: &Path) -
     Ok(path)
 }
 
-fn wait_for_mlx_server(port: u16) -> Result<()> {
+/// Waits until the server answers on `port`. Fails at once if the process has
+/// already exited, instead of holding up startup for the whole timeout.
+fn wait_for_mlx_server(port: u16, child: &mut Child) -> Result<()> {
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
     let started = Instant::now();
     loop {
         if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
             return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("llama server exited during startup ({status})");
         }
         if started.elapsed() >= MLX_SERVER_START_TIMEOUT {
             anyhow::bail!("llama server on port {port} did not become ready within 10 seconds");
@@ -504,6 +509,43 @@ mod tests {
                 hf_token: Some("test-token".to_string()),
             },
         }
+    }
+
+    /// A port nothing is listening on.
+    #[cfg(unix)]
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_wait_ends_when_the_server_process_exits() {
+        let mut child = Command::new("false").spawn().unwrap();
+        let started = Instant::now();
+        let err = wait_for_mlx_server(free_port(), &mut child).unwrap_err();
+        assert!(err.to_string().contains("exited during startup"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_wait_still_waits_for_a_slow_server() {
+        let port = free_port();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let server = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let _ = listener.accept();
+        });
+        let result = wait_for_mlx_server(port, &mut child);
+        let _ = child.kill();
+        let _ = child.wait();
+        result.unwrap();
+        server.join().unwrap();
     }
 
     #[test]

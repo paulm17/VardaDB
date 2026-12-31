@@ -460,6 +460,20 @@ impl<'a> PlannerPredicatePushdown for SqliteRuntime<'a> {
 
         Ok(uids.map(|list| list.into_iter().map(EntityId::new).collect()))
     }
+
+    fn count_candidates_capped(
+        &self,
+        type_name: &str,
+        predicate: &crate::query_planner::ir::FilterPredicate,
+        cap: usize,
+    ) -> Option<usize> {
+        if predicate.op != FilterOp::Eq {
+            return None;
+        }
+        let (main_ks, _) = self.resolver.storage.get_database(self.db_name)?;
+        let value = SqliteResolver::json_to_sqlite_value(&Self::graphql_value(&predicate.value));
+        main_ks.count_field_eq_capped(type_name, predicate.path.single()?, &value, cap)
+    }
 }
 
 impl<'a> PlannerFieldEval for SqliteRuntime<'a> {
