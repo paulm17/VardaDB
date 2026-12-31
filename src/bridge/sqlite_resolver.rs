@@ -1969,11 +1969,15 @@ impl SqliteResolver {
     ///   ✗ No unique-field enforcement (caller must ensure data is clean)
     ///   ✗ No BM25 / term indexing
     ///   ✗ No realtime event publishing
+    ///
+    /// Records that would duplicate a `@unique` value owned by another node are
+    /// logged and skipped; the rest of the batch still loads. Returns the
+    /// number of records skipped.
     pub fn batch_create_nodes(
         &self,
         records: &[crate::server::bulk_ingest::BulkRecord],
         type_metadata: &std::collections::HashMap<String, crate::engine::schema::TypeMetadata>,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         // Read keyspace BEFORE writer lock (different mutex — no deadlock concern).
         let keyspaces = self.storage.keyspaces.read().unwrap();
         let (main, _) = keyspaces
@@ -1982,12 +1986,13 @@ impl SqliteResolver {
         let main_clone = main.clone();
         drop(keyspaces);
 
-        let ts = self.storage.next_timestamp();
-        let ts_bytes = ts.to_bytes();
+        let batch_ts_bytes = self.storage.next_timestamp().to_bytes();
+        let mut skipped = 0usize;
 
         let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
         let vector_dims = backend.vector_dims();
-        let exists_sql = format!("SELECT 1 FROM {} WHERE key = ?1", main_clone.name());
+        let read_sql = format!("SELECT value FROM {} WHERE key = ?1", main_clone.name());
+        let delete_sql = format!("DELETE FROM {} WHERE key = ?1", main_clone.name());
         backend
             .write_batch(|conn| {
                 // Log metadata for debugging
@@ -2007,6 +2012,112 @@ impl SqliteResolver {
                         (t.millis << 16) | (t.counter as u64)
                     });
 
+                    // Reads go through `conn` to see this batch's own writes.
+                    let read = |key: &[u8]| -> anyhow::Result<Option<Vec<u8>>> {
+                        use rusqlite::OptionalExtension;
+                        Ok(conn
+                            .prepare_cached(&read_sql)?
+                            .query_row(rusqlite::params![key], |row| row.get(0))
+                            .optional()?)
+                    };
+                    let delete = |key: &[u8]| -> anyhow::Result<()> {
+                        conn.prepare_cached(&delete_sql)?
+                            .execute(rusqlite::params![key])?;
+                        Ok(())
+                    };
+                    let meta = type_metadata.get(&record.type_name);
+                    let is_unique =
+                        |field: &String| meta.is_some_and(|meta| meta.uniques.contains(field));
+                    let unique_key = |field: &str, value: &serde_json::Value| {
+                        Codec::encode_unique_index_key(
+                            &format!("{}.{}", record.type_name, field),
+                            &value.to_string(),
+                        )
+                    };
+
+                    // Normalize { id/uid: X } references to their string value
+                    let fields: Vec<(&String, serde_json::Value)> = record
+                        .fields
+                        .iter()
+                        .map(|(field, value)| (field, Self::normalize_bulk_value(value)))
+                        .collect();
+
+                    // Check every unique field before writing anything, so a
+                    // skipped record leaves no trace. Nulls are not values.
+                    let mut unique_keys = Vec::new();
+                    let mut duplicate = None;
+                    for (field, value) in &fields {
+                        if !is_unique(field) || value.is_null() {
+                            continue;
+                        }
+                        let key = unique_key(field, value);
+                        match read(&key)? {
+                            Some(owner) if owner != uid.to_be_bytes() => {
+                                duplicate = Some(*field);
+                                break;
+                            }
+                            _ => unique_keys.push(key),
+                        }
+                    }
+                    if let Some(field) = duplicate {
+                        skipped += 1;
+                        // Avoid flooding the log when most of a batch is duplicated.
+                        if skipped <= 10 {
+                            tracing::error!(
+                                uid,
+                                type_name = %record.type_name,
+                                field = %field,
+                                "Bulk ingest: skipped record with a duplicate unique value"
+                            );
+                        }
+                        continue;
+                    }
+
+                    let type_data_key = Codec::encode_data_key(uid, "_type");
+                    let is_existing = read(&type_data_key)?.is_some();
+                    // The batch timestamp would lose last-write-wins to an
+                    // earlier copy of the same record in this batch.
+                    let ts_bytes = if is_existing {
+                        self.storage.next_timestamp().to_bytes()
+                    } else {
+                        batch_ts_bytes
+                    };
+                    if is_existing {
+                        // Drop index entries for the values being replaced.
+                        for (field, _) in &fields {
+                            let Some(stored) = read(&Codec::encode_data_key(uid, field))? else {
+                                continue;
+                            };
+                            let payload = stored.get(16..).unwrap_or(&stored);
+                            let Ok(old) = serde_json::from_slice::<serde_json::Value>(payload)
+                            else {
+                                continue;
+                            };
+                            for desc in [false, true] {
+                                if let Some(encoded) = Self::encode_order_index_value(&old, desc) {
+                                    delete(&Codec::encode_order_index_key(
+                                        &record.type_name,
+                                        field,
+                                        desc,
+                                        &encoded,
+                                        uid,
+                                    ))?;
+                                }
+                            }
+                            if is_unique(field) {
+                                let key = unique_key(field, &old);
+                                // Data loaded before uniques were indexed may
+                                // share a value now owned by another node.
+                                if read(&key)?.is_some_and(|owner| owner == uid.to_be_bytes()) {
+                                    delete(&key)?;
+                                }
+                            }
+                        }
+                    }
+                    for key in &unique_keys {
+                        main_clone.batch_insert_on_conn(conn, key, &uid.to_be_bytes())?;
+                    }
+
                     // Type index entry
                     let type_idx_key = Codec::encode_type_index_key(&record.type_name, uid);
                     main_clone.batch_insert_on_conn(conn, &type_idx_key, &[])?;
@@ -2015,13 +2126,6 @@ impl SqliteResolver {
                     let type_val =
                         serde_json::to_vec(&serde_json::Value::String(record.type_name.clone()))
                             .map_err(|e| anyhow::anyhow!(e))?;
-                    let type_data_key = Codec::encode_data_key(uid, "_type");
-                    // Only a re-imported record can have search rows to
-                    // replace. Looking for them makes FTS5 flush its pending
-                    // writes, so skip it for new records.
-                    let is_existing = conn
-                        .prepare_cached(&exists_sql)?
-                        .exists(rusqlite::params![type_data_key])?;
                     let mut type_buf = Vec::with_capacity(16 + type_val.len());
                     type_buf.extend_from_slice(&ts_bytes);
                     type_buf.extend_from_slice(&type_val);
@@ -2036,24 +2140,8 @@ impl SqliteResolver {
                         rusqlite::params![uid as i64, record.type_name.as_str()],
                     )?;
 
-                    // User fields — normalize { id/uid: X } references to their string value
-                    for (field, value) in &record.fields {
-                        let normalized: serde_json::Value = match value {
-                            serde_json::Value::Object(map) => map
-                                .get("uid")
-                                .or_else(|| map.get("id"))
-                                .and_then(|v| match v {
-                                    serde_json::Value::String(s) => {
-                                        Some(serde_json::Value::String(s.clone()))
-                                    }
-                                    serde_json::Value::Number(n) => {
-                                        Some(serde_json::Value::String(n.to_string()))
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or_else(|| value.clone()),
-                            _ => value.clone(),
-                        };
+                    // User fields
+                    for (field, normalized) in &fields {
                         let val_bytes =
                             serde_json::to_vec(&normalized).map_err(|e| anyhow::anyhow!(e))?;
                         let key = Codec::encode_data_key(uid, field);
@@ -2063,7 +2151,7 @@ impl SqliteResolver {
                         main_clone.batch_upsert_lww_on_conn(conn, &key, &val_buf, &ts_bytes)?;
 
                         if let Some(encoded_value) =
-                            Self::encode_order_index_value(&normalized, false)
+                            Self::encode_order_index_value(normalized, false)
                         {
                             let asc_key = Codec::encode_order_index_key(
                                 &record.type_name,
@@ -2075,7 +2163,7 @@ impl SqliteResolver {
                             main_clone.batch_insert_on_conn(conn, &asc_key, &[])?;
                         }
                         if let Some(encoded_value) =
-                            Self::encode_order_index_value(&normalized, true)
+                            Self::encode_order_index_value(normalized, true)
                         {
                             let desc_key = Codec::encode_order_index_key(
                                 &record.type_name,
@@ -2088,7 +2176,10 @@ impl SqliteResolver {
                         }
                     }
 
-                    if let Some(meta) = type_metadata.get(&record.type_name) {
+                    if let Some(meta) = meta {
+                        // Only an existing record has search rows to replace.
+                        // Looking for them makes FTS5 flush its pending
+                        // writes, so new records skip it.
                         Self::batch_index_search_fields(
                             conn,
                             record,
@@ -2146,7 +2237,28 @@ impl SqliteResolver {
                 }
                 Ok(())
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if skipped > 0 {
+            tracing::error!(
+                skipped,
+                total = records.len(),
+                "Bulk ingest: records skipped for duplicate unique values"
+            );
+        }
+        Ok(skipped)
+    }
+
+    /// Flatten a `{ uid }` / `{ id }` reference to its string form.
+    fn normalize_bulk_value(value: &serde_json::Value) -> serde_json::Value {
+        value
+            .as_object()
+            .and_then(|map| map.get("uid").or_else(|| map.get("id")))
+            .and_then(|id| match id {
+                serde_json::Value::String(s) => Some(s.clone().into()),
+                serde_json::Value::Number(n) => Some(n.to_string().into()),
+                _ => None,
+            })
+            .unwrap_or_else(|| value.clone())
     }
 
     /// Write one bulk record's text and vector index rows on the batch's

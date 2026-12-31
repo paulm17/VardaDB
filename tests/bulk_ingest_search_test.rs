@@ -11,6 +11,7 @@ type Doc {
     title: String @search(by: [term])
     body: String @search(by: [fulltext, trigram])
     status: String
+    code: String @unique
     embedding: [Float] @vector
 }
 "#;
@@ -55,13 +56,18 @@ impl Db {
             .unwrap();
     }
 
-    async fn find(&self, filter: &str) -> Vec<String> {
-        let query = format!("{{ queryDoc(filter: {{ {filter} }}) {{ uid }} }}");
+    async fn run(&self, query: &str) -> Value {
         let response = self
             .schema
-            .execute_with_resolver(&query, Box::new(self.resolver.clone()))
+            .execute_with_resolver(query, Box::new(self.resolver.clone()))
             .await;
-        let json: Value = serde_json::from_str(&response).unwrap();
+        serde_json::from_str(&response).unwrap()
+    }
+
+    async fn find(&self, filter: &str) -> Vec<String> {
+        let json = self
+            .run(&format!("{{ queryDoc(filter: {{ {filter} }}) {{ uid }} }}"))
+            .await;
         assert!(json.get("errors").is_none(), "{json}");
         let mut uids: Vec<String> = json["data"]["queryDoc"]
             .as_array()
@@ -119,6 +125,13 @@ async fn bulk_reimport_replaces_search_rows() {
     assert_eq!(db.find(r#"title: { allofterms: "delta" }"#).await, ["1001"]);
     assert_eq!(db.nearest(3), (1001, 0.0));
 
+    // Stored data and sort order must agree with the search index.
+    let sorted = db.run("{ queryDoc(sort: { title: ASC }) { uid title } }").await;
+    assert_eq!(
+        sorted["data"]["queryDoc"],
+        json!([{"uid": "1002", "title": "beta"}, {"uid": "1001", "title": "delta"}])
+    );
+
     let backend = db.storage.backends.get("default").unwrap().clone();
     let conn = backend.get_reader().unwrap();
     for table in [
@@ -147,4 +160,55 @@ async fn bulk_load_keeps_records_with_unusable_vectors() {
     ]);
     assert_eq!(db.find(r#"title: { allofterms: "alpha" }"#).await, ["1001"]);
     assert_eq!(db.nearest(0).0, 1002, "only the valid vector is indexed");
+}
+
+fn coded(uid: u64, title: &str, code: Value) -> BulkRecord {
+    let fields = json!({"title": title, "code": code});
+    BulkRecord {
+        type_name: "Doc".to_string(),
+        uid: Some(uid),
+        fields: serde_json::from_value(fields).unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_load_enforces_unique_fields() {
+    let db = open();
+    let load = |records: &[BulkRecord]| {
+        db.resolver
+            .batch_create_nodes(records, &db.schema.type_metadata)
+            .unwrap()
+    };
+
+    // A duplicate within the batch is skipped and leaves nothing behind;
+    // records around it still load, and nulls never collide.
+    let skipped = load(&[
+        coded(1, "first", json!("a")),
+        coded(2, "duplicate", json!("a")),
+        coded(3, "third", json!("b")),
+        coded(4, "null", Value::Null),
+        coded(5, "null", Value::Null),
+    ]);
+    assert_eq!(skipped, 1);
+    assert_eq!(db.find(r#"code: { eq: "a" }"#).await, ["1"]);
+    assert!(db.find(r#"title: { allofterms: "duplicate" }"#).await.is_empty());
+    assert_eq!(db.find(r#"title: { allofterms: "null" }"#).await, ["4", "5"]);
+    let all = db.run("{ queryDoc { uid } }").await;
+    assert_eq!(all["data"]["queryDoc"].as_array().unwrap().len(), 4);
+
+    // Duplicates are caught across batches and by normal creates.
+    assert_eq!(load(&[coded(6, "late", json!("b"))]), 1);
+    let created = db
+        .run(r#"mutation { createDoc(input: { code: "b" }) { uid } }"#)
+        .await;
+    assert!(created.get("errors").is_some(), "{created}");
+
+    // Re-importing a record is not a duplicate of itself, and changing its
+    // value frees the old one.
+    assert_eq!(load(&[coded(1, "first", json!("a"))]), 0);
+    assert_eq!(load(&[coded(1, "first", json!("c"))]), 0);
+    assert!(db.find(r#"code: { eq: "a" }"#).await.is_empty());
+    assert_eq!(db.find(r#"code: { eq: "c" }"#).await, ["1"]);
+    assert_eq!(load(&[coded(7, "reuse", json!("a"))]), 0);
+    assert_eq!(db.find(r#"code: { eq: "a" }"#).await, ["7"]);
 }
