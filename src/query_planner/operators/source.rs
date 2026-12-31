@@ -16,7 +16,9 @@
 //!   deduplicated ascending-uid order, matching the legacy candidate-set
 //!   behavior of sorting by uid when no explicit sort is requested.
 
-use crate::query_planner::ir::{CursorValue, EntityId, FilterOp, FilterPredicate, QueryValue, SortDirection};
+use crate::query_planner::ir::{
+    CursorValue, EntityId, FilterOp, FilterPredicate, QueryValue, SortDirection,
+};
 use crate::query_planner::lower_filter_map;
 use crate::query_planner::operators::{
     CardinalityHint, ExecContext, ExecOperator, FilterOperator, FlowResult, OperatorKind,
@@ -24,7 +26,13 @@ use crate::query_planner::operators::{
 };
 use crate::query_planner::plan::{CandidatePlan, CandidateSource};
 
-fn record(ctx: &mut ExecContext, kind: &str, detail: String, rows_out: usize, start: std::time::Instant) {
+fn record(
+    ctx: &mut ExecContext,
+    kind: &str,
+    detail: String,
+    rows_out: usize,
+    start: std::time::Instant,
+) {
     ctx.explain.record(OperatorStat {
         kind: kind.to_string(),
         detail,
@@ -71,7 +79,10 @@ impl ExecOperator for FullTypeScan {
     }
     fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
         let start = std::time::Instant::now();
-        let ids = match ctx.runtime.scan_type(&self.type_name, self.cursor.as_ref(), self.limit) {
+        let ids = match ctx
+            .runtime
+            .scan_type(&self.type_name, self.cursor.as_ref(), self.limit)
+        {
             Ok(ids) => ids,
             Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
         };
@@ -197,8 +208,100 @@ pub struct TextBM25Scan {
     pub limit: Option<usize>,
 }
 
+/// Text scan whose FTS query is scoped to IDs produced by an indexed
+/// structured/relation source. The constraint source executes first so the
+/// runtime can apply the text limit only after scope filtering.
+pub struct ScopedTextBM25Scan {
+    pub type_name: String,
+    pub field: String,
+    pub op: FilterOp,
+    pub query: String,
+    pub limit: Option<usize>,
+    pub constraint: Box<dyn ExecOperator>,
+}
+
+impl ExecOperator for ScopedTextBM25Scan {
+    fn kind(&self) -> OperatorKind {
+        OperatorKind::Scan
+    }
+    fn detail(&self) -> String {
+        format!(
+            "scoped_text_bm25_scan type={} field={} op={} k={:?}",
+            self.type_name,
+            self.field,
+            self.op.as_str(),
+            self.limit
+        )
+    }
+    fn cardinality(&self) -> CardinalityHint {
+        CardinalityHint::Unbounded
+    }
+    fn output_ordering(&self) -> OutputOrdering {
+        OutputOrdering::Unordered
+    }
+    fn children(&self) -> Vec<&dyn ExecOperator> {
+        vec![self.constraint.as_ref()]
+    }
+    fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
+        let start = std::time::Instant::now();
+        let candidates = match self.constraint.execute(ctx) {
+            FlowResult::Rows(batches) => batches.into_iter().flat_map(|b| b.0).collect::<Vec<_>>(),
+            FlowResult::Continue => return FlowResult::Rows(Vec::new()),
+            other => return other.map_rows(|_| Vec::new()),
+        };
+        let scored = match ctx.runtime.text_search_scoped(
+            &self.type_name,
+            &self.field,
+            self.op,
+            &self.query,
+            &candidates,
+            self.limit,
+        ) {
+            Ok(rows) => rows,
+            Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
+        };
+        for (id, score) in &scored {
+            ctx.scores.insert(id.uid, *score);
+        }
+        if ctx.snippet_ctx.is_none() {
+            let (strategy, require_all) = match self.op {
+                FilterOp::AllOfTerms => ("term", true),
+                FilterOp::AnyOfTerms => ("term", false),
+                FilterOp::AllOfText => ("fulltext", true),
+                _ => ("fulltext", false),
+            };
+            if let Some(match_expr) =
+                crate::bridge::fts_query::build_fts_match_query(&self.query, require_all)
+            {
+                let (table, plain) = match strategy {
+                    "term" => ("fts_term_data", true),
+                    _ => ("fts_data", false),
+                };
+                ctx.snippet_ctx = Some(crate::engine::resolver::SnippetContext {
+                    table,
+                    index_field: if plain {
+                        self.field.clone()
+                    } else {
+                        format!("{}.{}", self.field, strategy)
+                    },
+                    match_expr,
+                });
+            }
+        }
+        let rows = scored.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let n = rows.len();
+        record(ctx, "scan", self.detail(), n, start);
+        FlowResult::Rows(vec![RowBatch(rows)])
+    }
+}
+
 impl TextBM25Scan {
-    pub fn new(type_name: impl Into<String>, field: impl Into<String>, op: FilterOp, query: impl Into<String>) -> Self {
+    pub fn new(
+        type_name: impl Into<String>,
+        field: impl Into<String>,
+        op: FilterOp,
+        query: impl Into<String>,
+    ) -> Self {
         TextBM25Scan {
             type_name: type_name.into(),
             field: field.into(),
@@ -236,10 +339,13 @@ impl ExecOperator for TextBM25Scan {
     }
     fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
         let start = std::time::Instant::now();
-        let scored = match ctx
-            .runtime
-            .text_search(&self.type_name, &self.field, self.op.clone(), &self.query, self.limit)
-        {
+        let scored = match ctx.runtime.text_search(
+            &self.type_name,
+            &self.field,
+            self.op.clone(),
+            &self.query,
+            self.limit,
+        ) {
             Ok(scored) => scored,
             Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
         };
@@ -274,7 +380,10 @@ impl ExecOperator for TextBM25Scan {
                 });
             }
         }
-        let rows = scored.into_iter().map(|(id, _score)| id).collect::<Vec<_>>();
+        let rows = scored
+            .into_iter()
+            .map(|(id, _score)| id)
+            .collect::<Vec<_>>();
         let out = vec![RowBatch(rows)];
         let n = out[0].len();
         record(ctx, "scan", self.detail(), n, start);
@@ -290,6 +399,60 @@ pub struct MultiTextScan {
     pub type_name: String,
     pub specs: Vec<crate::query_planner::traits::TextQuerySpec>,
     pub limit: Option<usize>,
+}
+
+/// Weighted multi-field text retrieval scoped to a structured candidate set.
+pub struct ScopedMultiTextScan {
+    pub type_name: String,
+    pub specs: Vec<crate::query_planner::traits::TextQuerySpec>,
+    pub limit: Option<usize>,
+    pub constraint: Box<dyn ExecOperator>,
+}
+
+impl ExecOperator for ScopedMultiTextScan {
+    fn kind(&self) -> OperatorKind {
+        OperatorKind::Scan
+    }
+    fn detail(&self) -> String {
+        format!(
+            "scoped_multi_text_scan type={} specs={}",
+            self.type_name,
+            self.specs.len()
+        )
+    }
+    fn cardinality(&self) -> CardinalityHint {
+        CardinalityHint::Unbounded
+    }
+    fn output_ordering(&self) -> OutputOrdering {
+        OutputOrdering::Unordered
+    }
+    fn children(&self) -> Vec<&dyn ExecOperator> {
+        vec![self.constraint.as_ref()]
+    }
+    fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
+        let start = std::time::Instant::now();
+        let candidates = match self.constraint.execute(ctx) {
+            FlowResult::Rows(batches) => batches.into_iter().flat_map(|b| b.0).collect::<Vec<_>>(),
+            FlowResult::Continue => return FlowResult::Rows(Vec::new()),
+            other => return other.map_rows(|_| Vec::new()),
+        };
+        let scored = match ctx.runtime.text_search_weighted_scoped(
+            &self.type_name,
+            &self.specs,
+            &candidates,
+            self.limit,
+        ) {
+            Ok(rows) => rows,
+            Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
+        };
+        for (id, score) in &scored {
+            ctx.scores.insert(id.uid, *score);
+        }
+        let rows = scored.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let n = rows.len();
+        record(ctx, "scan", self.detail(), n, start);
+        FlowResult::Rows(vec![RowBatch(rows)])
+    }
 }
 
 impl ExecOperator for MultiTextScan {
@@ -319,13 +482,14 @@ impl ExecOperator for MultiTextScan {
     }
     fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
         let start = std::time::Instant::now();
-        let scored = match ctx
-            .runtime
-            .text_search_weighted(&self.type_name, &self.specs, self.limit)
-        {
-            Ok(scored) => scored,
-            Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
-        };
+        let scored =
+            match ctx
+                .runtime
+                .text_search_weighted(&self.type_name, &self.specs, self.limit)
+            {
+                Ok(scored) => scored,
+                Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
+            };
         for (id, score) in &scored {
             ctx.scores.insert(id.uid, *score);
         }
@@ -383,15 +547,14 @@ impl ExecOperator for VectorKNNScan {
     }
     fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
         let start = std::time::Instant::now();
-        let scored = match ctx.runtime.vector_search(
-            &self.type_name,
-            &self.field,
-            &self.query,
-            self.limit,
-        ) {
-            Ok(scored) => scored,
-            Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
-        };
+        let scored =
+            match ctx
+                .runtime
+                .vector_search(&self.type_name, &self.field, &self.query, self.limit)
+            {
+                Ok(scored) => scored,
+                Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
+            };
         // Distances are lower-better; normalize into the shared `_score`
         // convention (similarity, higher-better).
         for (id, dist) in &scored {
@@ -765,11 +928,14 @@ impl ExecOperator for RelationExpandSource {
         };
 
         let child_refs: Vec<EntityId> = child_ids.iter().map(|uid| EntityId::new(*uid)).collect();
-        let mut parents: Vec<EntityId> =
-            match ctx.runtime.reverse_related_ids(&self.target_type, &self.inverse_field, &child_refs) {
-                Ok(list) => list,
-                Err(err) => return FlowResult::Error(PlannerError::Storage(err.to_string())),
-            };
+        let mut parents: Vec<EntityId> = match ctx.runtime.reverse_related_ids(
+            &self.target_type,
+            &self.inverse_field,
+            &child_refs,
+        ) {
+            Ok(list) => list,
+            Err(err) => return FlowResult::Error(PlannerError::Storage(err.to_string())),
+        };
         parents.sort_by_key(|e| e.uid);
         parents.dedup_by_key(|e| e.uid);
 

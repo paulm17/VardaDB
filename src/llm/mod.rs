@@ -268,6 +268,8 @@ fn write_mlx_server_config(config: &LLMConfig, bind: &str, server_path: &Path) -
             "embeddings_batch_size".to_string(),
             toml::Value::Integer(EMBEDDINGS_BATCH_SIZE as i64),
         );
+        // This is an HTTP embedding-request packing limit only. Keep it
+        // distinct from mlx-rs' explicit n_seq_max generation setting.
 
         if !server.contains_key("embedding") {
             // Not set by the inherited config: default embeddings on so
@@ -519,13 +521,17 @@ mod tests {
         assert!(content.contains("embedding = true"), "content: {content}");
         assert!(content.contains("port = 8080"));
         assert!(content.contains("embeddings_batch_size = 256"));
+        assert!(
+            !content.contains("n_seq_max = 256"),
+            "VardaDB must not derive generation slots from embedding batch size: {content}"
+        );
         assert!(content.contains("mxbai-embed-large-v1.Q8_0.gguf"));
 
         // ── Scenario 2: inherited config merged, VardaDB keys overridden ──
         let base = tempfile::NamedTempFile::new().unwrap();
         fs::write(
             base.path(),
-            "[server]\nbind = \"0.0.0.0\"\nport = 1\nembedding = true\nn_ctx = 2048\n\n[llamacpp]\npooling = \"mean\"\n",
+            "[server]\nbind = \"0.0.0.0\"\nport = 1\nembedding = true\nn_ctx = 2048\nn_seq_max = 8\n\n[llamacpp]\npooling = \"mean\"\n",
         )
         .unwrap();
 
@@ -539,6 +545,7 @@ mod tests {
         fs::remove_file(&path).ok();
 
         assert!(content.contains("n_ctx = 2048"), "inherited key lost: {content}");
+        assert!(content.contains("n_seq_max = 8"), "inherited generation slot setting lost: {content}");
         assert!(content.contains("pooling = \"mean\""));
         assert!(content.contains("embedding = true"));
         // VardaDB overrides bind/port even when inherited.

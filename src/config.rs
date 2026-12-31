@@ -21,7 +21,7 @@ pub struct VardaConfig {
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct SearchConfig {
     /// Dimensionality of the `vec_data` embedding column for newly created
-    /// databases. Defaults to 384; must match your embedding model
+    /// databases. Defaults to 1024; must match your embedding model
     /// (e.g. 1024 for mxbai-embed-large-v1). Existing tables keep their dims.
     pub vector_dims: Option<usize>,
 }

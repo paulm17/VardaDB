@@ -49,8 +49,8 @@ pub use relation::{CosineRerankOperator, RelatedIdsSource};
 pub use sort::{compare_stored, SortOperator};
 pub use source::{
     build_source_tree, FullTypeScan, HybridSearchScan, IntersectionSources, MultiTextScan,
-    OrderedIndexScan, PredicatePushdownSource, RelationExpandSource, TextBM25Scan,
-    UniqueLookupSource, UnionSources, VectorKNNScan,
+    OrderedIndexScan, PredicatePushdownSource, RelationExpandSource, ScopedMultiTextScan,
+    ScopedTextBM25Scan, TextBM25Scan, UniqueLookupSource, UnionSources, VectorKNNScan,
 };
 
 /// A batch of rows flowing between operators.

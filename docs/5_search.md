@@ -85,6 +85,29 @@ query {
 - `allofterms`: Contains all exact terms.
 - `anyofterms`: Contains any exact terms.
 
+Text predicates compose with ordinary `query<Type>` filters. For example, the
+status constraint is applied to the indexed candidate set before `first`,
+`offset`, or cursor pagination, so a matching row is not lost merely because
+higher-ranked text hits fail the structured constraint:
+
+```graphql
+query {
+    queryPost(
+        filter: {
+            title: { alloftext: "database systems" }
+            status: { eq: "published" }
+        }
+        first: 10
+    ) { uid title status _score }
+}
+```
+
+FTS rows are scoped to the requested GraphQL type before the ranked limit is
+applied. This matters when multiple types index the same field name. Scalar
+and relation constraints with usable indexes are intersected with the text
+source; unsupported logical text shapes retain the existing residual/fallback
+semantics rather than being rewritten as an unsound intersection.
+
 ## 3. Hybrid Search
 
 Hybrid search fuses keyword (BM25) and vector candidate lists with **Reciprocal Rank Fusion** (RRF, k=60): each side contributes its top-100 candidates and a row's score is `Σ 1/(60 + position)`. Results are ordered by fused score, best first.
@@ -208,7 +231,7 @@ query {
 
 ## 9. Vector Dimension Configuration
 
-The `vec_data` table's embedding dimension defaults to **384** but is configurable per deployment:
+The `vec_data` table's embedding dimension defaults to **1024** but is configurable per deployment:
 
 ```toml
 # varda config file

@@ -167,6 +167,34 @@ pub trait Resolver {
         query_metadata: &HashMap<String, QueryTypeMetadata>,
     ) -> Vec<u64>;
 
+    /// Fallible scan boundary used by GraphQL execution. Legacy callers may
+    /// continue using `scan_nodes`; implementations with planner/storage
+    /// errors override this method so the public API can expose them.
+    fn scan_nodes_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        sort: std::collections::HashMap<String, Value>,
+        first: Option<usize>,
+        after: Option<String>,
+        offset: Option<usize>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &HashMap<String, QueryTypeMetadata>,
+    ) -> Result<Vec<u64>, String> {
+        Ok(self.scan_nodes(
+            type_name,
+            filter,
+            sort,
+            first,
+            after,
+            offset,
+            uniques,
+            near_vector,
+            query_metadata,
+        ))
+    }
+
     fn scan_nodes_with_cache(
         &self,
         type_name: &str,
@@ -193,6 +221,33 @@ pub trait Resolver {
         )
     }
 
+    fn scan_nodes_with_cache_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        sort: std::collections::HashMap<String, Value>,
+        first: Option<usize>,
+        after: Option<String>,
+        offset: Option<usize>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &HashMap<String, QueryTypeMetadata>,
+        cache: &RequestCache,
+    ) -> Result<Vec<u64>, String> {
+        Ok(self.scan_nodes_with_cache(
+            type_name,
+            filter,
+            sort,
+            first,
+            after,
+            offset,
+            uniques,
+            near_vector,
+            query_metadata,
+            cache,
+        ))
+    }
+
     fn count_nodes(
         &self,
         type_name: &str,
@@ -201,6 +256,23 @@ pub trait Resolver {
         near_vector: Option<Vec<f64>>,
         query_metadata: &HashMap<String, QueryTypeMetadata>,
     ) -> usize;
+
+    fn count_nodes_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &HashMap<String, QueryTypeMetadata>,
+    ) -> Result<usize, String> {
+        Ok(self.count_nodes(
+            type_name,
+            filter,
+            uniques,
+            near_vector,
+            query_metadata,
+        ))
+    }
 
     fn count_nodes_with_cache(
         &self,
@@ -212,6 +284,25 @@ pub trait Resolver {
         _cache: &RequestCache,
     ) -> usize {
         self.count_nodes(type_name, filter, uniques, near_vector, query_metadata)
+    }
+
+    fn count_nodes_with_cache_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &HashMap<String, QueryTypeMetadata>,
+        cache: &RequestCache,
+    ) -> Result<usize, String> {
+        Ok(self.count_nodes_with_cache(
+            type_name,
+            filter,
+            uniques,
+            near_vector,
+            query_metadata,
+            cache,
+        ))
     }
 
     /// Facet aggregation: counts per distinct stored value of `group_field`
@@ -226,6 +317,26 @@ pub trait Resolver {
         _query_metadata: &HashMap<String, QueryTypeMetadata>,
     ) -> Vec<(String, i64)> {
         Vec::new()
+    }
+
+    /// Fallible facet boundary used by GraphQL execution. Implementations
+    /// override this when planner/storage errors must be observable instead
+    /// of being mistaken for an empty facet list.
+    fn facet_nodes_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        group_field: &str,
+        limit: Option<usize>,
+        query_metadata: &HashMap<String, QueryTypeMetadata>,
+    ) -> Result<Vec<(String, i64)>, String> {
+        Ok(self.facet_nodes(
+            type_name,
+            filter,
+            group_field,
+            limit,
+            query_metadata,
+        ))
     }
 
     // Resolve a list of related nodes (1:M) with filter/sort/pagination

@@ -1130,7 +1130,9 @@ impl Schema {
                                                             }
                                                         }
                                                     }
-                                                    Err(_) => Ok(None),
+                                                    Err(error) => {
+                                                        Err(async_graphql::Error::new(error))
+                                                    }
                                                 }
                                             } else {
                                                 // Scalar logic
@@ -1530,7 +1532,7 @@ impl Schema {
 
                                     let uids = if where_filter.is_some() || computed_sort_key.is_some()
                                     {
-                                        let mut rows = resolver.scan_nodes(
+                                        let mut rows = resolver.scan_nodes_result(
                                             &t_name,
                                             filter_map,
                                             if computed_sort_key.is_some() {
@@ -1544,7 +1546,7 @@ impl Schema {
                                             &uniques,
                                             near_vector,
                                             query_metadata.as_ref(),
-                                        );
+                                        )?;
                                         if let Some((expr, roots)) = &where_filter {
                                             rows.retain(|uid| {
                                                 matches!(
@@ -1610,7 +1612,7 @@ impl Schema {
                                         rows
                                     } else {
                                         match request_cache {
-                                            Some(cache) => resolver.scan_nodes_with_cache(
+                                            Some(cache) => resolver.scan_nodes_with_cache_result(
                                                 &t_name,
                                                 filter_map,
                                                 sort_map,
@@ -1622,7 +1624,7 @@ impl Schema {
                                                 query_metadata.as_ref(),
                                                 cache,
                                             ),
-                                            None => resolver.scan_nodes(
+                                            None => resolver.scan_nodes_result(
                                                 &t_name,
                                                 filter_map,
                                                 sort_map,
@@ -1633,7 +1635,7 @@ impl Schema {
                                                 near_vector,
                                                 query_metadata.as_ref(),
                                             ),
-                                        }
+                                        }?
                                     };
                                     let result: Vec<dynamic::FieldValue> = uids
                                         .into_iter()
@@ -1711,7 +1713,7 @@ impl Schema {
                                     }
 
                                     let count = match request_cache {
-                                        Some(cache) => resolver.count_nodes_with_cache(
+                                        Some(cache) => resolver.count_nodes_with_cache_result(
                                             &t_name,
                                             filter_map,
                                             &uniques,
@@ -1719,14 +1721,14 @@ impl Schema {
                                             query_metadata.as_ref(),
                                             cache,
                                         ),
-                                        None => resolver.count_nodes(
+                                        None => resolver.count_nodes_result(
                                             &t_name,
                                             filter_map,
                                             &uniques,
                                             None,
                                             query_metadata.as_ref(),
                                         ),
-                                    };
+                                    }?;
 
                                     Ok(Some(dynamic::FieldValue::value(
                                         async_graphql::Value::Number((count as i64).into()),
@@ -1771,13 +1773,13 @@ impl Schema {
                                             limit = Some(n as usize);
                                         }
                                     }
-                                    let facets = resolver.facet_nodes(
+                                    let facets = resolver.facet_nodes_result(
                                         &t_name,
                                         filter_map,
                                         &group_field,
                                         limit,
                                         query_metadata.as_ref(),
-                                    );
+                                    )?;
                                     let result: Vec<dynamic::FieldValue> = facets
                                         .into_iter()
                                         .map(dynamic::FieldValue::owned_any)

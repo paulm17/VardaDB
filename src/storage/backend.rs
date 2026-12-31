@@ -190,6 +190,8 @@ impl Storage {
             SqliteTable::new_main("default_main".to_string(), default_backend.clone());
         let default_history =
             SqliteTable::new("default_history".to_string(), default_backend.clone());
+        default_backend.start_node_type_index_migration(default_main.name())?;
+        default_backend.start_fts_scope_index_migration()?;
         initial_keyspaces.insert("default".to_string(), (default_main, default_history));
 
         let registry = sys_table.prefix(b"db:");
@@ -232,6 +234,8 @@ impl Storage {
 
                     let main_table = SqliteTable::new_main(main_name, b_arc.clone());
                     let hist_table = SqliteTable::new(hist_name, b_arc.clone());
+                    b_arc.start_node_type_index_migration(main_table.name())?;
+                    b_arc.start_fts_scope_index_migration()?;
 
                     initial_keyspaces.insert(db_name.clone(), (main_table, hist_table));
                     dbg_println!("Storage: Discovered and loaded database '{}'", db_name);
@@ -373,6 +377,11 @@ impl Storage {
 
         let main_table = SqliteTable::new_main(main_name.clone(), new_backend.clone());
         let history_table = SqliteTable::new(history_name, new_backend.clone());
+        // Publish immediately; pre-existing data is migrated by a resumable
+        // background worker and typed search waits for its durable completion
+        // marker before joining the side-index.
+        new_backend.start_node_type_index_migration(main_table.name())?;
+        new_backend.start_fts_scope_index_migration()?;
 
         self.backends.insert(name.to_string(), new_backend);
 
@@ -411,15 +420,18 @@ impl Storage {
         let history_name = format!("{}_history", name);
 
         Self::initialize_database_tables(new_backend.as_ref(), &main_name, &history_name)?;
+        let main_table = SqliteTable::new_main(main_name.clone(), new_backend.clone());
+        let history_table = SqliteTable::new(history_name, new_backend.clone());
+        // As above, migrate pre-existing data asynchronously so rebinding a
+        // large database never blocks the caller.
+        new_backend.start_node_type_index_migration(main_table.name())?;
+        new_backend.start_fts_scope_index_migration()?;
 
         // Update registry
         self.sys_table.insert(
             registry_key.as_bytes(),
             db_path.to_string_lossy().as_bytes(),
         )?;
-
-        let main_table = SqliteTable::new_main(main_name, new_backend.clone());
-        let history_table = SqliteTable::new(history_name, new_backend.clone());
 
         self.backends.insert(name.to_string(), new_backend);
 

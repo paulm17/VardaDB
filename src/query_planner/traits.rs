@@ -108,6 +108,28 @@ pub trait PlannerIndexAccess {
         limit: Option<usize>,
     ) -> anyhow::Result<Vec<(EntityId, f64)>>;
 
+    /// Text search restricted to an already narrowed candidate set. The
+    /// candidate IDs are supplied before the text limit is applied, allowing
+    /// storage implementations to avoid scanning unrelated FTS rows.
+    fn text_search_scoped(
+        &self,
+        type_name: &str,
+        field: &str,
+        op: FilterOp,
+        query: &str,
+        candidate_ids: &[EntityId],
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<(EntityId, f64)>> {
+        let allowed: std::collections::HashSet<u64> =
+            candidate_ids.iter().map(|id| id.uid).collect();
+        let mut rows = self.text_search(type_name, field, op, query, None)?;
+        rows.retain(|(id, _)| allowed.contains(&id.uid));
+        if let Some(limit) = limit {
+            rows.truncate(limit);
+        }
+        Ok(rows)
+    }
+
     /// Weighted multi-predicate text search: runs each spec through
     /// [`PlannerIndexAccess::text_search`] and fuses the per-field rankings
     /// with weighted Reciprocal Rank Fusion
@@ -141,15 +163,64 @@ pub trait PlannerIndexAccess {
                 }
             }
         }
-        let mut out: Vec<(EntityId, f64)> = acc
-            .into_values()
-            .map(|(score, id)| (id, score))
-            .collect();
+        let mut out: Vec<(EntityId, f64)> =
+            acc.into_values().map(|(score, id)| (id, score)).collect();
         out.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.uid.cmp(&b.0.uid))
         });
+        Ok(out)
+    }
+
+    /// Weighted text search over a precomputed candidate set. Each predicate
+    /// is scoped before its per-predicate limit, then rankings are fused using
+    /// the same weighted RRF contract as `text_search_weighted`.
+    fn text_search_weighted_scoped(
+        &self,
+        type_name: &str,
+        specs: &[TextQuerySpec],
+        candidate_ids: &[EntityId],
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<(EntityId, f64)>> {
+        const RRF_K: f64 = 60.0;
+        let k = limit.unwrap_or(10_000);
+        let mut acc: HashMap<u64, (f64, EntityId)> = HashMap::new();
+        for spec in specs {
+            let op = match (spec.strategy.as_str(), spec.require_all) {
+                ("term", true) => FilterOp::AllOfTerms,
+                ("term", false) => FilterOp::AnyOfTerms,
+                ("fulltext", true) => FilterOp::AllOfText,
+                _ => FilterOp::AnyOfText,
+            };
+            let rows = self.text_search_scoped(
+                type_name,
+                &spec.field,
+                op,
+                &spec.query,
+                candidate_ids,
+                Some(k),
+            )?;
+            for (idx, (id, _score)) in rows.into_iter().enumerate() {
+                let contribution = spec.boost / (RRF_K + idx as f64 + 1.0);
+                match acc.entry(id.uid) {
+                    Entry::Occupied(mut e) => e.get_mut().0 += contribution,
+                    Entry::Vacant(e) => {
+                        e.insert((contribution, id));
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(EntityId, f64)> =
+            acc.into_values().map(|(score, id)| (id, score)).collect();
+        out.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.uid.cmp(&b.0.uid))
+        });
+        if let Some(limit) = limit {
+            out.truncate(limit);
+        }
         Ok(out)
     }
 
@@ -264,14 +335,15 @@ pub trait PlannerRuntime:
 {
 }
 
-impl<T> PlannerRuntime for T where T: PlannerCatalog
-    + PlannerIndexAccess
-    + PlannerStorage
-    + PlannerRelations
-    + PlannerPredicatePushdown
-    + PlannerFieldEval
-    + Send
-    + Sync
+impl<T> PlannerRuntime for T where
+    T: PlannerCatalog
+        + PlannerIndexAccess
+        + PlannerStorage
+        + PlannerRelations
+        + PlannerPredicatePushdown
+        + PlannerFieldEval
+        + Send
+        + Sync
 {
 }
 

@@ -32,14 +32,22 @@ impl<'a> SqliteRuntime<'a> {
     }
 
     fn main(&self) -> Option<crate::storage::sqlite_backend::SqliteTable> {
-        self.resolver.storage.get_database(self.db_name).map(|(m, _)| m)
+        self.resolver
+            .storage
+            .get_database(self.db_name)
+            .map(|(m, _)| m)
     }
 
     fn graphql_value(v: &QueryValue) -> async_graphql::Value {
         async_graphql::Value::from(v)
     }
 
-    fn type_prefix_uids(&self, type_name: &str, after: Option<&CursorValue>, limit: Option<usize>) -> Vec<EntityId> {
+    fn type_prefix_uids(
+        &self,
+        type_name: &str,
+        after: Option<&CursorValue>,
+        limit: Option<usize>,
+    ) -> Vec<EntityId> {
         let prefix = Codec::encode_type_prefix(type_name);
         let mut start_key = prefix.clone();
         if let Some(CursorValue::Entity(e)) = after {
@@ -154,11 +162,10 @@ impl<'a> PlannerIndexAccess for SqliteRuntime<'a> {
         let index_pred = format!("{}.{}", type_name, field);
         let idx_key = Codec::encode_unique_index_key(&index_pred, &val_str);
         match self.resolver.storage.get(self.db_name, &idx_key)? {
-            Some(bytes) if bytes.len() == 8 => {
-                Ok(Some(EntityId::typed(type_name, byteorder::BigEndian::read_u64(
-                    &bytes,
-                ))))
-            }
+            Some(bytes) if bytes.len() == 8 => Ok(Some(EntityId::typed(
+                type_name,
+                byteorder::BigEndian::read_u64(&bytes),
+            ))),
             _ => Ok(None),
         }
     }
@@ -218,12 +225,60 @@ impl<'a> PlannerIndexAccess for SqliteRuntime<'a> {
             FilterOp::AnyOfText => ("fulltext", false),
             _ => return Ok(vec![]),
         };
+        // Keep unpaginated planner probes bounded. The ranked resolver streams
+        // FTS rows and retains at most this many type-correct matches, so a
+        // missing GraphQL `first` cannot request an unbounded result buffer.
         let k = limit.unwrap_or(10_000);
-        Ok(self
-            .resolver
-            .search_text_bm25(query, field, strategy, k, require_all)
+        let rows = self.resolver.search_text_bm25_for_type(
+            query,
+            field,
+            strategy,
+            type_name,
+            k,
+            require_all,
+        )?;
+        Ok(rows
             .into_iter()
-            .filter(|(uid, _)| self.resolver.get_node_type(*uid).as_deref() == Some(type_name))
+            .map(|(uid, score)| (EntityId::typed(type_name, uid), score))
+            .collect())
+    }
+
+    fn text_search_scoped(
+        &self,
+        type_name: &str,
+        field: &str,
+        op: FilterOp,
+        query: &str,
+        candidate_ids: &[EntityId],
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<(EntityId, f64)>> {
+        let (strategy, require_all) = match op {
+            FilterOp::AllOfTerms => ("term", true),
+            FilterOp::AnyOfTerms => ("term", false),
+            FilterOp::AllOfText => ("fulltext", true),
+            FilterOp::AnyOfText => ("fulltext", false),
+            _ => return Ok(vec![]),
+        };
+        // Candidate sources are authoritative for the requested planner type.
+        // Keep explicitly typed IDs for this type and avoid probing the KV
+        // store once per FTS row; the SQL UID scope already bounds the result
+        // set and those probes turned a 1k-candidate search into thousands of
+        // synchronous reader acquisitions.
+        let scoped_candidates = candidate_ids
+            .iter()
+            .filter(|id| id.type_name.as_deref().map_or(true, |name| name == type_name))
+            .cloned()
+            .collect::<Vec<_>>();
+        let rows = self.resolver.search_text_bm25_for_uids(
+            query,
+            field,
+            strategy,
+            &scoped_candidates,
+            limit.unwrap_or(usize::MAX),
+            require_all,
+        )?;
+        Ok(rows
+            .into_iter()
             .map(|(uid, score)| (EntityId::typed(type_name, uid), score))
             .collect())
     }
@@ -234,14 +289,13 @@ impl<'a> PlannerIndexAccess for SqliteRuntime<'a> {
         _field: &str,
         vector: &[f64],
         limit: Option<usize>,
-    ) -> anyhow::Result<Vec<(EntityId, f64)>> {        let k = limit.unwrap_or(50);
+    ) -> anyhow::Result<Vec<(EntityId, f64)>> {
+        let k = limit.unwrap_or(50);
         Ok(self
             .resolver
             .search_vectors(vector, k)
             .into_iter()
-            .filter(|(uid, _)| {
-                self.resolver.get_node_type(*uid).as_deref() == Some(type_name)
-            })
+            .filter(|(uid, _)| self.resolver.get_node_type(*uid).as_deref() == Some(type_name))
             .map(|(uid, dist)| (EntityId::typed(type_name, uid), dist))
             .collect())
     }
@@ -505,6 +559,17 @@ pub mod test_stub {
         ) -> anyhow::Result<Vec<(EntityId, f64)>> {
             Ok(vec![])
         }
+        fn text_search_scoped(
+            &self,
+            _type_name: &str,
+            _field: &str,
+            _op: FilterOp,
+            _query: &str,
+            _candidate_ids: &[EntityId],
+            _limit: Option<usize>,
+        ) -> anyhow::Result<Vec<(EntityId, f64)>> {
+            Ok(vec![])
+        }
         fn vector_search(
             &self,
             _type_name: &str,
@@ -536,7 +601,11 @@ pub mod test_stub {
         ) -> anyhow::Result<Vec<EntityId>> {
             Ok(vec![])
         }
-        fn fetch_entity(&self, id: &EntityId, _fields: &[FieldPath]) -> anyhow::Result<QueryRecord> {
+        fn fetch_entity(
+            &self,
+            id: &EntityId,
+            _fields: &[FieldPath],
+        ) -> anyhow::Result<QueryRecord> {
             Ok(QueryRecord {
                 id: id.clone(),
                 fields: Default::default(),
@@ -547,7 +616,10 @@ pub mod test_stub {
             ids: &[EntityId],
             fields: &[FieldPath],
         ) -> anyhow::Result<Vec<QueryRecord>> {
-            Ok(ids.iter().map(|id| self.fetch_entity(id, fields)).collect::<anyhow::Result<Vec<_>>>()?)
+            Ok(ids
+                .iter()
+                .map(|id| self.fetch_entity(id, fields))
+                .collect::<anyhow::Result<Vec<_>>>()?)
         }
         fn count_type(
             &self,

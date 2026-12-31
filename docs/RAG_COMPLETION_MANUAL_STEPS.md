@@ -12,7 +12,7 @@ All code changes are complete and every workspace compiles (`cargo check` clean;
 
 ## Step 1 — Configure vector dimensions BEFORE first startup
 
-The live corpus uses `mxbai-embed-large-v1` (1024 dims), but `vec_data` defaults to `float[384]`.
+The live corpus uses `mxbai-embed-large-v1` (1024 dims), and `vec_data` defaults to `float[1024]`.
 
 Pick ONE before starting VardaDB / running the ingester against a fresh DB:
 

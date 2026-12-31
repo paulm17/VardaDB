@@ -29,8 +29,8 @@ use crate::query_planner::operators::pagination::{
 };
 use crate::query_planner::operators::sort::SortOperator;
 use crate::query_planner::operators::source::{
-    build_source_tree, HybridSearchScan, MultiTextScan, OrderedIndexScan, TextBM25Scan, VecSource,
-    VectorKNNScan,
+    build_source_tree, HybridSearchScan, MultiTextScan, OrderedIndexScan, ScopedMultiTextScan,
+    ScopedTextBM25Scan, TextBM25Scan, VecSource, VectorKNNScan,
 };
 use crate::query_planner::operators::{ExecContext, ExecOperator, FlowResult};
 use crate::query_planner::plan::{CandidatePlan, RawFilterMap};
@@ -72,6 +72,132 @@ fn text_search_op(
 enum BaseSource {
     Search(Box<dyn ExecOperator>, &'static str),
     Planned(CandidatePlan),
+    /// Ranked search constrained by one or more independent indexed sources.
+    /// The plan is retained for explain/metrics while the ranked source keeps
+    /// relevance ordering through the intersection.
+    ScopedSearch {
+        source: Box<dyn ExecOperator>,
+        plan: CandidatePlan,
+        shape: &'static str,
+    },
+}
+
+const TEXT_FILTER_OPS: [&str; 4] = ["allofterms", "anyofterms", "alloftext", "anyoftext"];
+
+/// Remove text predicates from the root filter while retaining independent
+/// scalar and relation constraints for candidate planning. Nested relation
+/// maps are intentionally preserved; their own planner recursively handles
+/// indexed child predicates. Logical groups are cleaned recursively so an
+/// `and` containing text plus status can still use the status index.
+fn without_text_predicates(filter: &RawFilterMap) -> RawFilterMap {
+    fn clean_map(
+        map: &async_graphql::indexmap::IndexMap<async_graphql::Name, Value>,
+    ) -> Option<Value> {
+        let has_operator = map.keys().any(|key| {
+            TEXT_FILTER_OPS.contains(&key.as_str())
+                || matches!(
+                    key.as_str(),
+                    "eq" | "ne"
+                        | "gt"
+                        | "ge"
+                        | "lt"
+                        | "le"
+                        | "in"
+                        | "contains"
+                        | "between"
+                        | "near"
+                        | "within"
+                        | "intersects"
+                )
+        });
+        if !has_operator {
+            return Some(Value::Object(map.clone()));
+        }
+
+        let mut cleaned = map.clone();
+        for key in TEXT_FILTER_OPS {
+            cleaned.shift_remove(key);
+        }
+        cleaned.shift_remove("boost");
+        cleaned.shift_remove("strategy");
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(Value::Object(cleaned))
+        }
+    }
+
+    fn clean_value(value: &Value) -> Option<Value> {
+        let Value::Object(map) = value else {
+            return Some(value.clone());
+        };
+        // Logical groups contain filter objects and are safe to recurse into.
+        if map
+            .keys()
+            .all(|key| matches!(key.as_str(), "and" | "or" | "not"))
+        {
+            let mut out = map.clone();
+            for logical in ["and", "or"] {
+                if let Some(Value::List(items)) = map.get(logical) {
+                    let kept = items.iter().filter_map(clean_value).collect::<Vec<_>>();
+                    if kept.is_empty() {
+                        out.shift_remove(logical);
+                    } else {
+                        out.insert(async_graphql::Name::new(logical), Value::List(kept));
+                    }
+                }
+            }
+            if let Some(not) = map.get("not") {
+                match clean_value(not) {
+                    Some(cleaned) => {
+                        out.insert(async_graphql::Name::new("not"), cleaned);
+                    }
+                    None => {
+                        out.shift_remove("not");
+                    }
+                }
+            }
+            return (!out.is_empty()).then_some(Value::Object(out));
+        }
+        clean_map(map)
+    }
+
+    filter
+        .iter()
+        .filter_map(|(field, value)| clean_value(value).map(|value| (field.clone(), value)))
+        .collect()
+}
+
+/// Scoped intersection is sound only when every text predicate being used as
+/// the ranked source is a root-level conjunct. Text nested under `or`/`not`
+/// needs branch-aware planning; leave that shape on the existing residual
+/// path until such a plan can be constructed without changing semantics.
+fn has_nested_logical_text(filter: &RawFilterMap) -> bool {
+    fn value_has_text(value: &Value) -> bool {
+        if let Value::List(items) = value {
+            return items.iter().any(value_has_text);
+        }
+        let Value::Object(map) = value else {
+            return false;
+        };
+        if map
+            .keys()
+            .any(|key| TEXT_FILTER_OPS.contains(&key.as_str()))
+        {
+            return true;
+        }
+        map.iter().any(|(key, value)| {
+            matches!(key.as_str(), "and" | "or" | "not")
+                && match value {
+                    Value::List(items) => items.iter().any(value_has_text),
+                    other => value_has_text(other),
+                }
+        })
+    }
+
+    filter.iter().any(|(field, value)| {
+        matches!(field.as_str(), "and" | "or" | "not") && value_has_text(value)
+    })
 }
 
 /// Highest-boost spec wins; input order (deterministic field/strategy sort)
@@ -100,23 +226,63 @@ fn build_base_source(
     k: usize,
     hybrid_shape: &'static str,
 ) -> BaseSource {
+    let structured_filter = without_text_predicates(filter);
+    let scoped_plan = if !text_specs.is_empty()
+        && !structured_filter.is_empty()
+        && near_vector.is_none()
+        && !has_nested_logical_text(filter)
+    {
+        Some(plan_candidates(
+            db_name,
+            type_name,
+            &structured_filter,
+            uniques,
+            metadata,
+        ))
+    } else {
+        None
+    };
+
     match (near_vector, text_specs.is_empty()) {
         // Hybrid fusion needs one text query; with multiple predicates the
         // highest-boosted one rides the hybrid path and the rest apply as
         // residual filters downstream.
         (Some(vec), false) => {
             let spec = primary_spec(text_specs);
-            BaseSource::Search(
-                Box::new(HybridSearchScan {
-                    type_name: type_name.to_string(),
-                    field: spec.field.clone(),
-                    text_query: spec.query.clone(),
-                    require_all: spec.require_all,
-                    vector: vec.clone(),
-                    limit: Some(k),
-                }),
-                hybrid_shape,
-            )
+            let search: Box<dyn ExecOperator> = Box::new(HybridSearchScan {
+                type_name: type_name.to_string(),
+                field: spec.field.clone(),
+                text_query: spec.query.clone(),
+                require_all: spec.require_all,
+                vector: vec.clone(),
+                limit: Some(k),
+            });
+            if let Some(plan) = scoped_plan.filter(|plan| plan.source.kind() != "full_type_scan") {
+                let constraints = build_source_tree(type_name, &plan.source)
+                    .unwrap_or_else(|_| Box::new(VecSource::new("empty_constraints", vec![])));
+                BaseSource::ScopedSearch {
+                    source: Box::new(ScopedTextBM25Scan {
+                        type_name: type_name.to_string(),
+                        field: spec.field.clone(),
+                        op: text_search_op(
+                            type_name,
+                            &spec.field,
+                            &spec.strategy,
+                            &spec.query,
+                            spec.require_all,
+                            k,
+                        )
+                        .op,
+                        query: spec.query.clone(),
+                        limit: None,
+                        constraint: constraints,
+                    }),
+                    plan,
+                    shape: "hybrid_search_scoped",
+                }
+            } else {
+                BaseSource::Search(search, hybrid_shape)
+            }
         }
         (Some(vec), true) => BaseSource::Search(
             Box::new(VectorKNNScan {
@@ -129,29 +295,69 @@ fn build_base_source(
         ),
         (None, false) if text_specs.len() == 1 => {
             let spec = &text_specs[0];
-            BaseSource::Search(
-                Box::new(text_search_op(
-                    type_name,
-                    &spec.field,
-                    &spec.strategy,
-                    &spec.query,
-                    spec.require_all,
-                    k,
-                )),
-                "text_bm25",
-            )
+            if let Some(plan) = scoped_plan.filter(|plan| plan.source.kind() != "full_type_scan") {
+                let constraints = build_source_tree(type_name, &plan.source)
+                    .unwrap_or_else(|_| Box::new(VecSource::new("empty_constraints", vec![])));
+                BaseSource::ScopedSearch {
+                    source: Box::new(ScopedTextBM25Scan {
+                        type_name: type_name.to_string(),
+                        field: spec.field.clone(),
+                        op: text_search_op(
+                            type_name,
+                            &spec.field,
+                            &spec.strategy,
+                            &spec.query,
+                            spec.require_all,
+                            k,
+                        )
+                        .op,
+                        query: spec.query.clone(),
+                        limit: None,
+                        constraint: constraints,
+                    }),
+                    plan,
+                    shape: "text_bm25_scoped",
+                }
+            } else {
+                BaseSource::Search(
+                    Box::new(text_search_op(
+                        type_name,
+                        &spec.field,
+                        &spec.strategy,
+                        &spec.query,
+                        spec.require_all,
+                        k,
+                    )),
+                    "text_bm25",
+                )
+            }
         }
-        (None, false) => BaseSource::Search(
-            Box::new(MultiTextScan {
+        (None, false) => {
+            let search: Box<dyn ExecOperator> = Box::new(MultiTextScan {
                 type_name: type_name.to_string(),
                 specs: text_specs.to_vec(),
-                limit: Some(k),
-            }),
-            "multi_text_bm25",
-        ),
-        (None, true) => {
-            BaseSource::Planned(plan_candidates(db_name, type_name, filter, uniques, metadata))
+                limit: if scoped_plan.is_some() { None } else { Some(k) },
+            });
+            if let Some(plan) = scoped_plan.filter(|plan| plan.source.kind() != "full_type_scan") {
+                let constraints = build_source_tree(type_name, &plan.source)
+                    .unwrap_or_else(|_| Box::new(VecSource::new("empty_constraints", vec![])));
+                BaseSource::ScopedSearch {
+                    source: Box::new(ScopedMultiTextScan {
+                        type_name: type_name.to_string(),
+                        specs: text_specs.to_vec(),
+                        limit: None,
+                        constraint: constraints,
+                    }),
+                    plan,
+                    shape: "multi_text_bm25_scoped",
+                }
+            } else {
+                BaseSource::Search(search, "multi_text_bm25")
+            }
         }
+        (None, true) => BaseSource::Planned(plan_candidates(
+            db_name, type_name, filter, uniques, metadata,
+        )),
     }
 }
 
@@ -187,7 +393,7 @@ pub fn build_scan_pipeline(
     // Row-level residual: full lowered filter for search-driven sources;
     // for planned bases the plan's own (semi-join-stripped) residual.
     let residual: Option<LogicalFilter> = match &base {
-        BaseSource::Search(..) => {
+        BaseSource::Search(..) | BaseSource::ScopedSearch { .. } => {
             if filter.is_empty() {
                 None
             } else {
@@ -224,6 +430,17 @@ pub fn build_scan_pipeline(
                     p.execute_uids(runtime).unwrap_or_default(),
                 )),
             }
+        }
+        BaseSource::ScopedSearch {
+            source,
+            plan,
+            shape: s,
+        } => {
+            let narrowed = plan.source.kind() != "full_type_scan";
+            used_candidates = narrowed;
+            shape = s.to_string();
+            kept_plan = Some(plan);
+            source
         }
     };
 
@@ -399,6 +616,9 @@ pub fn build_count_pipeline(
     let mut kept_plan: Option<CandidatePlan> = None;
     let (shape, used_candidates) = match &base {
         BaseSource::Search(_, s) => ((*s).to_string(), false),
+        BaseSource::ScopedSearch { shape, plan, .. } => {
+            (shape.to_string(), plan.source.kind() != "full_type_scan")
+        }
         BaseSource::Planned(plan) => {
             let narrowed = plan.source.kind() != "full_type_scan";
             (
@@ -413,6 +633,7 @@ pub fn build_count_pipeline(
     };
     let source: Box<dyn ExecOperator> = match base {
         BaseSource::Search(op, _) => op,
+        BaseSource::ScopedSearch { source, .. } => source,
         BaseSource::Planned(plan) => {
             kept_plan = Some(plan);
             let p = kept_plan.as_ref().expect("planned base captured");

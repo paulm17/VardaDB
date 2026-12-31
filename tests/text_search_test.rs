@@ -195,3 +195,562 @@ async fn test_text_search() {
         1
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_search_update_removes_all_legacy_duplicate_scope_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let schema = Schema::load_from_sdl("type Post { title: String @search(by: [term]) }").unwrap();
+    let resolver = Box::new(SqliteResolver::new(storage.clone(), "default"));
+
+    let created = schema
+        .execute_with_resolver(
+            r#"mutation { createPost(input: {title: "original"}) { uid } }"#,
+            resolver.clone(),
+        )
+        .await;
+    let created: Value = serde_json::from_str(&created).unwrap();
+    let uid = created["data"]["createPost"]["uid"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+
+    // Simulate a legacy duplicate source row and the corresponding row that
+    // the resumable mirror migration would have copied.
+    let backend = storage.backends.get("default").unwrap().clone();
+    backend
+        .with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO fts_term_data(uid, field, text_content) VALUES (?1, 'title', 'stale')",
+                rusqlite::params![uid as i64],
+            )?;
+            let rowid: i64 = conn.query_row(
+                "SELECT rowid FROM fts_term_data WHERE uid = ?1 AND field = 'title' ORDER BY rowid DESC LIMIT 1",
+                rusqlite::params![uid as i64],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO fts_scope_term_data(rowid, uid, field, text_content) VALUES (?1, ?2, 'title', 'stale')",
+                rusqlite::params![rowid, format!("u{}", uid)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    schema
+        .execute_with_resolver(
+            &format!(
+                "mutation {{ updatePost(uid: \"{}\", input: {{title: \"fresh\"}}) }}",
+                uid
+            ),
+            resolver.clone(),
+        )
+        .await;
+
+    let stale = schema
+        .execute_with_resolver(
+            r#"query { queryPost(filter: {title: {allofterms: "stale"}}) { uid } }"#,
+            resolver.clone(),
+        )
+        .await;
+    let stale: Value = serde_json::from_str(&stale).unwrap();
+    assert_eq!(stale["data"]["queryPost"].as_array().unwrap().len(), 0);
+    let fresh = schema
+        .execute_with_resolver(
+            r#"query { queryPost(filter: {title: {allofterms: "fresh"}}) { uid } }"#,
+            resolver,
+        )
+        .await;
+    let fresh: Value = serde_json::from_str(&fresh).unwrap();
+    assert_eq!(fresh["data"]["queryPost"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_search_intersects_indexed_constraints_before_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let schema = Schema::load_from_sdl(
+        r##"
+        type Post {
+            title: String @search(by: [term])
+            status: String
+        }
+        "##,
+    )
+    .unwrap();
+    let resolver = Box::new(SqliteResolver::new(storage, "default"));
+
+    for i in 0..12 {
+        let status = if i == 11 { "published" } else { "draft" };
+        let mutation = format!(
+            "mutation {{ createPost(input: {{title: \"needle\", status: \"{}\"}}) {{ title }} }}",
+            status
+        );
+        schema
+            .execute_with_resolver(&mutation, resolver.clone())
+            .await;
+    }
+
+    let response = schema
+        .execute_with_resolver(
+            r#"query {
+                queryPost(
+                    filter: { title: { allofterms: "needle" }, status: { eq: "published" } }
+                    first: 1
+                ) { title status }
+            }"#,
+            resolver.clone(),
+        )
+        .await;
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let rows = json["data"]["queryPost"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "indexed text + structured filter must not overfetch a fixed prefix: {json}"
+    );
+    assert_eq!(rows[0]["status"], "published");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_search_scopes_type_before_rank_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let schema = Schema::load_from_sdl(
+        "
+        type Post { title: String @search(by: [term]) }
+        type Article { title: String @search(by: [term]) }
+        ",
+    )
+    .unwrap();
+    let resolver = Box::new(SqliteResolver::new(storage, "default"));
+
+    // FTS tables are shared across GraphQL types. Populate enough rows of a
+    // different type to exhaust the old global BM25 LIMIT before the Post row.
+    for _ in 0..20 {
+        schema
+            .execute_with_resolver(
+                r#"mutation { createArticle(input: { title: "needle" }) { title } }"#,
+                resolver.clone(),
+            )
+            .await;
+    }
+    schema
+        .execute_with_resolver(
+            r#"mutation { createPost(input: { title: "needle" }) { title } }"#,
+            resolver.clone(),
+        )
+        .await;
+    schema
+        .execute_with_resolver(
+            r#"mutation { createPost(input: { title: "needle needle" }) { title } }"#,
+            resolver.clone(),
+        )
+        .await;
+
+    let response = schema
+        .execute_with_resolver(
+            r#"query { queryPost(filter: { title: { allofterms: "needle" } }, first: 1) { title } }"#,
+            resolver.clone(),
+        )
+        .await;
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let rows = json["data"]["queryPost"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "type scoping must happen before the ranked limit: {json}"
+    );
+
+    // The type filter must remain before pagination for a multi-row page too:
+    // both Post matches are returned despite the larger Article prefix, with
+    // each query variant's BM25 order retained and no global FTS page cap.
+    let response = schema
+        .execute_with_resolver(
+            r#"query { queryPost(filter: { title: { allofterms: "needle" } }, first: 2) { title } }"#,
+            resolver.clone(),
+        )
+        .await;
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let rows = json["data"]["queryPost"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "typed top-k must not be exhausted by other types: {json}"
+    );
+    assert_eq!(rows[0]["title"], "needle needle");
+    assert_eq!(rows[1]["title"], "needle");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_search_type_index_is_backfilled_before_attach_and_rebind() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let attach_path = source_dir.path().join("attached-legacy.db");
+    let rebind_path = source_dir.path().join("rebind-legacy.db");
+    let schema = Schema::load_from_sdl(
+        "type Post { title: String @search(by: [term]) }",
+    )
+    .unwrap();
+
+    {
+        let storage = std::sync::Arc::new(Storage::new(source_dir.path(), None).unwrap());
+        storage
+            .create_database_with_path("attached", Some(attach_path.display().to_string()))
+            .unwrap();
+        storage
+            .create_database_with_path("rebind", Some(rebind_path.display().to_string()))
+            .unwrap();
+        for database in ["attached", "rebind"] {
+            let resolver = Box::new(SqliteResolver::new(storage.clone(), database));
+            schema
+                .execute_with_resolver(
+                    r#"mutation { createPost(input: { title: "legacy needle" }) { uid } }"#,
+                    resolver,
+                )
+                .await;
+        }
+        storage.flush().unwrap();
+    }
+
+    // Simulate a pre-migration file: the FTS and KV type indexes remain, but
+    // the relational side-index and its migration marker are absent and must
+    // be recreated/backfilled by the attach/rebind lifecycle path itself.
+    for path in [&attach_path, &rebind_path] {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS node_types;
+             DROP TABLE IF EXISTS node_type_index_migrations",
+        )
+        .unwrap();
+    }
+
+    let storage = std::sync::Arc::new(Storage::new(target_dir.path(), None).unwrap());
+    storage
+        .create_database_with_path("attached", Some(attach_path.display().to_string()))
+        .unwrap();
+    storage.create_database("rebind").unwrap();
+    storage
+        .update_db_path("rebind", &rebind_path.display().to_string())
+        .unwrap();
+
+    for database in ["attached", "rebind"] {
+        let resolver = Box::new(SqliteResolver::new(storage.clone(), database));
+        let response = schema
+            .execute_with_resolver(
+                r#"query { queryPost(filter: { title: { allofterms: "legacy needle" } }) { title } }"#,
+                resolver,
+            )
+            .await;
+        let json: Value = serde_json::from_str(&response).unwrap();
+        let rows = json["data"]["queryPost"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "legacy type index was not backfilled: {json}");
+    }
+}
+
+#[test]
+fn typed_search_propagates_missing_type_index_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(Storage::new(dir.path(), None).unwrap());
+    let backend = storage.backends.get("default").unwrap().clone();
+    backend.wait_for_node_type_index("default_main").unwrap();
+    backend
+        .with_writer(|conn| {
+            conn.execute(
+                "UPDATE node_type_index_migrations SET complete = 0 WHERE main_table = 'default_main'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let resolver = SqliteResolver::new(storage, "default");
+    let error = resolver
+        .search_text_bm25_for_type("needle", "title", "term", "Post", 2, true)
+        .expect_err("missing migration worker must not look like no matches");
+    assert!(error.to_string().contains("typed text search unavailable"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_typed_search_and_count_expose_missing_type_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(Storage::new(dir.path(), None).unwrap());
+    let backend = storage.backends.get("default").unwrap().clone();
+    backend.wait_for_node_type_index("default_main").unwrap();
+    backend
+        .with_writer(|conn| {
+            conn.execute(
+                "UPDATE node_type_index_migrations SET complete = 0 WHERE main_table = 'default_main'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let schema = Schema::load_from_sdl(
+        "type Post { title: String @search(by: [term]) }",
+    )
+    .unwrap();
+    let resolver = Box::new(SqliteResolver::new(storage, "default"));
+    let response = schema
+        .execute_with_resolver(
+            r#"query {
+                queryPost(filter: { title: { allofterms: "needle" } }) { title }
+                countPost(filter: { title: { allofterms: "needle" } })
+                aggregatePost(filter: { title: { allofterms: "needle" } }, groupBy: "title") {
+                    value
+                    count
+                }
+            }"#,
+            resolver.clone(),
+        )
+        .await;
+    let json: Value = serde_json::from_str(&response).unwrap();
+    assert!(
+        json["errors"].as_array().is_some_and(|errors| !errors.is_empty()),
+        "migration failure must be a GraphQL error, not empty data: {json}"
+    );
+
+    let aggregate_response = schema
+        .execute_with_resolver(
+            r#"query {
+                aggregatePost(filter: { title: { allofterms: "needle" } }, groupBy: "title") {
+                    value
+                    count
+                }
+            }"#,
+            resolver,
+        )
+        .await;
+    let aggregate_json: Value = serde_json::from_str(&aggregate_response).unwrap();
+    assert!(
+        aggregate_json["errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty()),
+        "aggregate migration failure must be a GraphQL error: {aggregate_json}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_search_equal_scores_use_uid_tie_break_for_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let schema = Schema::load_from_sdl(
+        "type Post { title: String @search(by: [term]) }",
+    )
+    .unwrap();
+    let resolver = Box::new(SqliteResolver::new(storage, "default"));
+    schema
+        .execute_with_resolver(
+            r#"mutation { createPost(input: { title: "same score" }) { uid } }"#,
+            resolver.clone(),
+        )
+        .await;
+    schema
+        .execute_with_resolver(
+            r#"mutation { createPost(input: { title: "same score" }) { uid } }"#,
+            resolver.clone(),
+        )
+        .await;
+
+    let response = schema
+        .execute_with_resolver(
+            r#"query { queryPost(filter: { title: { allofterms: "same score" } }, first: 2) { uid } }"#,
+            resolver.clone(),
+        )
+        .await;
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let rows = json["data"]["queryPost"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "both equal-score rows should be present: {json}");
+    let first_uid = rows[0]["uid"].as_str().unwrap().to_string();
+    let second_uid = rows[1]["uid"].as_str().unwrap().to_string();
+    assert!(first_uid < second_uid, "equal BM25 rows must tie-break by UID");
+
+    let response = schema
+        .execute_with_resolver(
+            r#"query { queryPost(filter: { title: { allofterms: "same score" } }, first: 1, offset: 1) { uid } }"#,
+            resolver,
+        )
+        .await;
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let rows = json["data"]["queryPost"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "offset page should contain the second tie row: {json}");
+    assert_eq!(rows[0]["uid"], second_uid);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_search_equal_scores_order_u64_uids_across_signed_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let schema = Schema::load_from_sdl(
+        "type Post { title: String @search(by: [term]) }",
+    )
+    .unwrap();
+    let resolver = SqliteResolver::new(storage, "default");
+    let mut search_fields = std::collections::HashMap::new();
+    search_fields.insert("title".to_string(), vec!["term".to_string()]);
+    let low_uid = i64::MAX as u64 - 1;
+    let high_uid = i64::MAX as u64 + 1;
+    for uid in [high_uid, low_uid] {
+        resolver
+            .create_node_internal(
+                "Post",
+                uid,
+                std::collections::HashMap::from([(
+                    "title".to_string(),
+                    serde_json::json!("boundary tie"),
+                )]),
+                &[],
+                &[],
+                &search_fields,
+                vardadb::realtime::bus::MutationSource::Local,
+                None,
+            )
+            .unwrap();
+    }
+
+    let response = schema
+        .execute_with_resolver(
+            r#"query { queryPost(filter: { title: { allofterms: "boundary tie" } }, first: 2) { uid } }"#,
+            Box::new(resolver.clone()),
+        )
+        .await;
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let rows = json["data"]["queryPost"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "both boundary IDs should match: {json}");
+    assert_eq!(rows[0]["uid"], low_uid.to_string());
+    assert_eq!(rows[1]["uid"], high_uid.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_scope_does_not_rewrite_logical_filter_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let schema = Schema::load_from_sdl(
+        "
+        type Post {
+            title: String @search(by: [term])
+            status: String
+        }
+        ",
+    )
+    .unwrap();
+    let resolver = Box::new(SqliteResolver::new(storage, "default"));
+
+    for status in ["published", "featured", "draft"] {
+        let mutation = format!(
+            "mutation {{ createPost(input: {{title: \"needle\", status: \"{}\"}}) {{ title }} }}",
+            status
+        );
+        schema
+            .execute_with_resolver(&mutation, resolver.clone())
+            .await;
+    }
+
+    // The OR branch is deliberately left on residual evaluation. Treating it
+    // as an AND constraint would incorrectly discard one of the two matches.
+    let response = schema
+        .execute_with_resolver(
+            r#"query {
+                queryPost(
+                    filter: {
+                        title: { allofterms: "needle" }
+                        or: [{ status: { eq: "published" } }, { status: { eq: "featured" } }]
+                    }
+                ) { status }
+            }"#,
+            resolver,
+        )
+        .await;
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let rows = json["data"]["queryPost"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "logical filter branches must retain OR semantics: {json}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_search_scopes_inverse_relation_constraints_before_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let schema = Schema::load_from_sdl(
+        r##"
+        directive @hasInverse(field: String!) on FIELD_DEFINITION
+        type Tag {
+            name: String
+            posts: [Post] @hasInverse(field: "tag")
+        }
+        type Post {
+            title: String @search(by: [term])
+            tag: Tag @hasInverse(field: "posts")
+        }
+        "##,
+    )
+    .unwrap();
+    let resolver = Box::new(SqliteResolver::new(storage, "default"));
+
+    let target_tag = schema
+        .execute_with_resolver(
+            r#"mutation { createTag(input: { name: "target" }) { uid } }"#,
+            resolver.clone(),
+        )
+        .await;
+    let target_uid = serde_json::from_str::<Value>(&target_tag).unwrap()["data"]["createTag"]
+        ["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other_tag = schema
+        .execute_with_resolver(
+            r#"mutation { createTag(input: { name: "other" }) { uid } }"#,
+            resolver.clone(),
+        )
+        .await;
+    let other_uid = serde_json::from_str::<Value>(&other_tag).unwrap()["data"]["createTag"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Insert distractors first so a fixed text overfetch prefix cannot reach
+    // the matching post whose inverse relation is added last.
+    for _ in 0..12 {
+        let mutation = format!(
+            "mutation {{ createPost(input: {{ title: \"needle\", tag: {{ uid: \"{}\" }} }}) {{ uid }} }}",
+            other_uid
+        );
+        schema
+            .execute_with_resolver(&mutation, resolver.clone())
+            .await;
+    }
+    let mutation = format!(
+        "mutation {{ createPost(input: {{ title: \"needle\", tag: {{ uid: \"{}\" }} }}) {{ uid }} }}",
+        target_uid
+    );
+    schema
+        .execute_with_resolver(&mutation, resolver.clone())
+        .await;
+
+    let response = schema
+        .execute_with_resolver(
+            r#"query {
+                queryPost(
+                    filter: {
+                        title: { allofterms: "needle" }
+                        tag: { name: { eq: "target" } }
+                    }
+                    first: 1
+                ) { title }
+            }"#,
+            resolver,
+        )
+        .await;
+    let json: Value = serde_json::from_str(&response).unwrap();
+    let rows = json["data"]["queryPost"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "inverse relation candidate must be applied before text pagination: {json}"
+    );
+}

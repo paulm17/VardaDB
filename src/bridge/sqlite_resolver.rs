@@ -200,8 +200,6 @@ impl SqliteResolver {
         value
     }
 
-
-
     fn encode_sortable_f64(value: f64) -> [u8; 8] {
         let bits = value.to_bits();
         let sortable = if bits & (1 << 63) != 0 {
@@ -284,7 +282,11 @@ impl SqliteResolver {
         Ok(())
     }
 
-    pub(crate) fn rebuild_order_index_for_field(&self, type_name: &str, field: &str) -> Result<(), String> {
+    pub(crate) fn rebuild_order_index_for_field(
+        &self,
+        type_name: &str,
+        field: &str,
+    ) -> Result<(), String> {
         let (main_ks, _) = self
             .storage
             .get_database(&self.db_name)
@@ -493,6 +495,7 @@ impl SqliteResolver {
                                             uid,
                                         );
                                     let _ = self.storage.remove(&self.db_name, &type_idx_key);
+                                    let _ = self.remove_node_type_index(uid);
 
                                     event_type_name = current_type;
                                     mutation_type = crate::realtime::bus::MutationType::Delete;
@@ -546,6 +549,7 @@ impl SqliteResolver {
                                     let type_idx_key = Codec::encode_type_index_key(type_name, uid);
                                     let _res =
                                         self.storage.insert(&self.db_name, &type_idx_key, &[]);
+                                    let _ = self.upsert_node_type_index(uid, type_name);
                                     if crate::debug_logging() {
                                         println!(
                                             "Sync: Insert Type Index Key: {:?}, Result: {:?}",
@@ -747,6 +751,14 @@ impl SqliteResolver {
         }
     }
 
+    fn fts_scope_route(strategy: &str) -> &'static str {
+        match strategy {
+            "term" => "fts_scope_term_data",
+            "trigram" => "fts_scope_trigram_data",
+            _ => "fts_scope_data",
+        }
+    }
+
     fn write_term_index(
         &self,
         uid: u64,
@@ -766,12 +778,39 @@ impl SqliteResolver {
             "INSERT INTO {}(uid, field, text_content) VALUES (?1, ?2, ?3)",
             table
         );
+        let scope_table = Self::fts_scope_route(strategy);
 
         let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
         backend
             .with_writer(|conn| {
+                let old_rowids = {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT rowid FROM {table} WHERE uid = ?1 AND field = ?2"
+                    ))?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![uid_i64, index_field], |row| row.get(0))?
+                        .collect::<Result<Vec<i64>, _>>()?;
+                    rows
+                };
                 conn.execute(&sql_del, rusqlite::params![uid_i64, index_field])?;
+                for rowid in old_rowids {
+                    conn.execute(
+                        &format!("DELETE FROM {scope_table} WHERE rowid = ?1"),
+                        rusqlite::params![rowid],
+                    )?;
+                }
                 conn.execute(&sql_ins, rusqlite::params![uid_i64, index_field, text])?;
+                let rowid: i64 = conn.query_row(
+                    &format!("SELECT rowid FROM {table} WHERE uid = ?1 AND field = ?2"),
+                    rusqlite::params![uid_i64, index_field],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    &format!(
+                        "INSERT OR REPLACE INTO {scope_table}(rowid, uid, field, text_content) VALUES (?1, ?2, ?3, ?4)"
+                    ),
+                    rusqlite::params![rowid, format!("u{}", uid), index_field, text],
+                )?;
                 Ok(())
             })
             .map_err(|e| e.to_string())?;
@@ -793,10 +832,26 @@ impl SqliteResolver {
         };
         let uid_i64 = uid as i64;
         let sql_del = format!("DELETE FROM {} WHERE uid = ?1 AND field = ?2", table);
+        let scope_table = Self::fts_scope_route(strategy);
         let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
         backend
             .with_writer(|conn| {
+                let old_rowids = {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT rowid FROM {table} WHERE uid = ?1 AND field = ?2"
+                    ))?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![uid_i64, index_field], |row| row.get(0))?
+                        .collect::<Result<Vec<i64>, _>>()?;
+                    rows
+                };
                 conn.execute(&sql_del, rusqlite::params![uid_i64, index_field])?;
+                for rowid in old_rowids {
+                    conn.execute(
+                        &format!("DELETE FROM {scope_table} WHERE rowid = ?1"),
+                        rusqlite::params![rowid],
+                    )?;
+                }
                 Ok(())
             })
             .map_err(|e| e.to_string())?;
@@ -810,6 +865,286 @@ impl SqliteResolver {
         field: &str,
         strategy: &str,
         k: usize,
+        require_all: bool,
+    ) -> Vec<(u64, f64)> {
+        self.search_text_bm25_inner(query, field, strategy, Some(k), require_all)
+    }
+
+    /// Ranked text retrieval scoped to one GraphQL type before applying the
+    /// requested limit. FTS rows are shared across types, so limiting the
+    /// global FTS result first can exhaust the page with another type's rows
+    /// and hide valid matches for the requested type.
+    pub fn search_text_bm25_for_type(
+        &self,
+        query: &str,
+        field: &str,
+        strategy: &str,
+        type_name: &str,
+        k: usize,
+        require_all: bool,
+    ) -> anyhow::Result<Vec<(u64, f64)>> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let (table, plain) = Self::fts_route(strategy);
+        let index_field = if plain {
+            field.to_string()
+        } else {
+            format!("{}.{}", field, strategy)
+        };
+        let Some(fts_query) = crate::bridge::fts_query::build_fts_match_query(query, require_all)
+        else {
+            return Ok(Vec::new());
+        };
+        let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
+        let main_table = if self.db_name == "default" {
+            "default_main".to_string()
+        } else {
+            format!("{}_main", self.db_name)
+        };
+        // The relational type side-index is built asynchronously for legacy
+        // databases. Do not silently return partial typed results or fall back
+        // to an unbounded FTS scan while it is incomplete: wait for the
+        // durable, resumable migration marker instead.
+        if let Err(error) = backend.wait_for_node_type_index(&main_table) {
+            return Err(anyhow::anyhow!(
+                "typed text search unavailable for database '{}' while type-index migration is incomplete: {}",
+                self.db_name,
+                error
+            ));
+        }
+        let Ok(conn) = backend.get_reader() else {
+            return Err(anyhow::anyhow!(
+                "typed text search unavailable for database '{}': unable to open reader",
+                self.db_name
+            ));
+        };
+
+        // The relational side-index lets SQLite apply the type predicate while
+        // FTS is producing rank-ordered rows. This preserves exact
+        // type-before-page semantics and lets the virtual table stop at k,
+        // rather than probing the KV store for every global FTS match.
+        let sql = format!(
+            "SELECT f.uid, bm25({table}) FROM {table} AS f \
+             JOIN node_types AS nt ON nt.uid = CAST(f.uid AS INTEGER) \
+             WHERE f.text_content MATCH ?1 AND f.field = ?2 AND nt.type_name = ?3 \
+             ORDER BY f.rank, CASE WHEN CAST(f.uid AS INTEGER) < 0 THEN 1 ELSE 0 END, \
+             CAST(f.uid AS INTEGER) LIMIT ?4"
+        );
+        let mut best = Vec::with_capacity(k);
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(
+                rusqlite::params![fts_query, index_field, type_name, k as i64],
+                |row| {
+                    let uid: i64 = row.get(0)?;
+                    let score: f64 = row.get(1)?;
+                    Ok((uid as u64, -score))
+                },
+            ) {
+                for row in rows.flatten() {
+                    best.push(row);
+                }
+            }
+        }
+        backend.return_reader(conn);
+        Ok(best)
+    }
+
+    /// Run ranked FTS against a bounded candidate UID set. SQLite limits a
+    /// single statement's bind parameters, so candidates are queried in
+    /// chunks and the BM25 rows are merged before applying `k`.
+    pub fn search_text_bm25_for_uids(
+        &self,
+        query: &str,
+        field: &str,
+        strategy: &str,
+        candidate_ids: &[crate::query_planner::ir::EntityId],
+        k: usize,
+        require_all: bool,
+    ) -> anyhow::Result<Vec<(u64, f64)>> {
+        const UID_CHUNK: usize = 800;
+        let started = std::time::Instant::now();
+        let table = Self::fts_scope_route(strategy);
+        let plain = matches!(strategy, "term" | "trigram");
+        let index_field = if plain {
+            field.to_string()
+        } else {
+            format!("{}.{}", field, strategy)
+        };
+        let Some(fts_query) = crate::bridge::fts_query::build_fts_match_query(query, require_all)
+        else {
+            return Ok(Vec::new());
+        };
+        let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
+        backend.wait_for_fts_scope_index()?;
+        let conn = backend.get_reader().map_err(|error| {
+            anyhow::anyhow!(
+                "scoped text search unavailable for database '{}': unable to open reader: {error}",
+                self.db_name
+            )
+        })?;
+        let mut merged = Vec::new();
+        for (chunk_index, chunk) in candidate_ids.chunks(UID_CHUNK).enumerate() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let chunk_started = std::time::Instant::now();
+            let uid_terms = chunk
+                .iter()
+                .map(|id| format!("u{}", id.uid))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let scoped_query = format!("uid:({uid_terms}) AND text_content:({fts_query})");
+            let sql = format!(
+                "SELECT uid, bm25({table}) FROM {table} \
+                 WHERE {table} MATCH ?1 AND field = ?2 ORDER BY rank LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|error| {
+                anyhow::anyhow!(
+                    "scoped text search failed for database '{}' (table={table}, field={index_field}, chunk={chunk_index}): {error}",
+                    self.db_name
+                )
+            })?;
+            let params: [&dyn rusqlite::ToSql; 3] = [&scoped_query, &index_field, &(k as i64)];
+            let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+                let uid: String = row.get(0)?;
+                let uid = uid.strip_prefix('u').ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        "invalid scoped FTS UID".into(),
+                    )
+                })?;
+                let uid = uid.parse::<u64>().map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                let score: f64 = row.get(1)?;
+                Ok((uid, -score))
+            }).map_err(|error| {
+                anyhow::anyhow!(
+                    "scoped text search failed for database '{}' (table={table}, field={index_field}, chunk={chunk_index}): {error}",
+                    self.db_name
+                )
+            })?;
+            let before = merged.len();
+            for row in rows.flatten() {
+                merged.push(row);
+            }
+            if crate::debug_logging() {
+                println!(
+                    "FTS scoped chunk db={} table={} field={} strategy={} chunk={} candidates={} rows={} elapsed_ms={} total_ms={}",
+                    self.db_name,
+                    table,
+                    index_field,
+                    strategy,
+                    chunk_index,
+                    chunk.len(),
+                    merged.len() - before,
+                    chunk_started.elapsed().as_millis(),
+                    started.elapsed().as_millis(),
+                );
+            }
+        }
+        backend.return_reader(conn);
+        merged.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        merged.truncate(k);
+        if crate::debug_logging() {
+            println!(
+                "FTS scoped complete db={} table={} field={} strategy={} candidates={} rows={} elapsed_ms={}",
+                self.db_name,
+                table,
+                index_field,
+                strategy,
+                candidate_ids.len(),
+                merged.len(),
+                started.elapsed().as_millis(),
+            );
+        }
+        Ok(merged)
+    }
+
+    /// Run several independent indexed text variants against one already
+    /// narrowed candidate set. Each variant is ranked independently and the
+    /// best BM25 score per UID is retained, preserving callers that use
+    /// alternate query formulations without concatenating them into one
+    /// full-text expression.
+    pub fn search_text_bm25_multi_for_uids(
+        &self,
+        specs: &[crate::query_planner::traits::TextQuerySpec],
+        candidate_ids: &[crate::query_planner::ir::EntityId],
+        per_variant_limit: usize,
+    ) -> anyhow::Result<Vec<(u64, f64, usize)>> {
+        let started = std::time::Instant::now();
+        let mut best: std::collections::HashMap<u64, (f64, usize)> =
+            std::collections::HashMap::new();
+        for (variant, spec) in specs.iter().enumerate() {
+            let variant_started = std::time::Instant::now();
+            for (uid, score) in self.search_text_bm25_for_uids(
+                &spec.query,
+                &spec.field,
+                &spec.strategy,
+                candidate_ids,
+                per_variant_limit,
+                spec.require_all,
+            )? {
+                match best.get_mut(&uid) {
+                    Some((best_score, _)) if *best_score >= score => {}
+                    Some(slot) => *slot = (score, variant),
+                    None => {
+                        best.insert(uid, (score, variant));
+                    }
+                }
+            }
+            if crate::debug_logging() {
+                println!(
+                    "FTS scoped variant db={} variant={} field={} strategy={} candidates={} rows={} elapsed_ms={} total_ms={}",
+                    self.db_name,
+                    variant,
+                    spec.field,
+                    spec.strategy,
+                    candidate_ids.len(),
+                    best.len(),
+                    variant_started.elapsed().as_millis(),
+                    started.elapsed().as_millis(),
+                );
+            }
+        }
+        let mut rows = best
+            .into_iter()
+            .map(|(uid, (score, variant))| (uid, score, variant))
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        if crate::debug_logging() {
+            println!(
+                "FTS scoped multi complete db={} variants={} candidates={} rows={} elapsed_ms={}",
+                self.db_name,
+                specs.len(),
+                candidate_ids.len(),
+                rows.len(),
+                started.elapsed().as_millis(),
+            );
+        }
+        Ok(rows)
+    }
+
+    fn search_text_bm25_inner(
+        &self,
+        query: &str,
+        field: &str,
+        strategy: &str,
+        limit: Option<usize>,
         require_all: bool,
     ) -> Vec<(u64, f64)> {
         let (table, plain) = Self::fts_route(strategy);
@@ -829,22 +1164,44 @@ impl SqliteResolver {
             Err(_) => return vec![],
         };
 
-        let sql = format!("SELECT uid, bm25({}) FROM {} WHERE text_content MATCH ?1 AND field = ?2 ORDER BY rank LIMIT ?3", table, table);
+        let sql = if limit.is_some() {
+            format!("SELECT uid, bm25({}) FROM {} WHERE text_content MATCH ?1 AND field = ?2 ORDER BY rank LIMIT ?3", table, table)
+        } else {
+            format!("SELECT uid, bm25({}) FROM {} WHERE text_content MATCH ?1 AND field = ?2 ORDER BY rank", table, table)
+        };
         let out = (|| -> Result<Vec<(u64, f64)>, rusqlite::Error> {
             // Note: ranking in sqlite FTS is negative (most negative is best). So we negate it to positive.
             let mut stmt = conn.prepare(&sql)?;
 
-            let rows =
-                stmt.query_map(rusqlite::params![fts_query, index_field, k as i64], |row| {
-                    let uid: i64 = row.get(0)?;
-                    let score: f64 = row.get(1)?;
-                    Ok((uid as u64, -score))
-                })?;
-
             let mut out = Vec::new();
-            for r in rows {
-                if let Ok(val) = r {
-                    out.push(val);
+            match limit {
+                Some(k) => {
+                    let rows = stmt.query_map(
+                        rusqlite::params![fts_query, index_field, k as i64],
+                        |row| {
+                            let uid: i64 = row.get(0)?;
+                            let score: f64 = row.get(1)?;
+                            Ok((uid as u64, -score))
+                        },
+                    )?;
+                    for r in rows {
+                        if let Ok(val) = r {
+                            out.push(val);
+                        }
+                    }
+                }
+                None => {
+                    let rows =
+                        stmt.query_map(rusqlite::params![fts_query, index_field], |row| {
+                            let uid: i64 = row.get(0)?;
+                            let score: f64 = row.get(1)?;
+                            Ok((uid as u64, -score))
+                        })?;
+                    for r in rows {
+                        if let Ok(val) = r {
+                            out.push(val);
+                        }
+                    }
                 }
             }
             Ok(out)
@@ -884,10 +1241,10 @@ impl SqliteResolver {
         let conn = backend.get_reader().ok()?;
         let out = (|| -> Result<Option<String>, rusqlite::Error> {
             let mut stmt = conn.prepare(&sql)?;
-            let mut rows =
-                stmt.query_map(rusqlite::params![uid as i64, match_expr, index_field], |row| {
-                    row.get::<_, Option<String>>(0)
-                })?;
+            let mut rows = stmt.query_map(
+                rusqlite::params![uid as i64, match_expr, index_field],
+                |row| row.get::<_, Option<String>>(0),
+            )?;
             match rows.next() {
                 Some(Ok(v)) => Ok(v),
                 _ => Ok(None),
@@ -1465,6 +1822,10 @@ impl SqliteResolver {
                 type_val_buf.extend_from_slice(&ts_bytes);
                 type_val_buf.extend_from_slice(&type_val_bytes);
                 main.batch_upsert_lww_on_conn(conn, &type_data_key, &type_val_buf, &ts_bytes)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO node_types(uid, type_name) VALUES (?1, ?2)",
+                    rusqlite::params![uid as i64, type_name],
+                )?;
 
                 for (field, value) in &fields {
                     if uniques.contains(field) {
@@ -1630,6 +1991,10 @@ impl SqliteResolver {
                         &type_data_key,
                         &type_buf,
                         &ts_bytes,
+                    )?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO node_types(uid, type_name) VALUES (?1, ?2)",
+                        rusqlite::params![uid as i64, record.type_name.as_str()],
                     )?;
 
                     // User fields — normalize { id/uid: X } references to their string value
@@ -2022,6 +2387,18 @@ impl SqliteResolver {
         self.storage
             .put_batch_lww(&self.db_name, batch_items, &timestamp)
             .map_err(|e| e.to_string())?;
+        self.storage
+            .backends
+            .get(&self.db_name)
+            .ok_or_else(|| format!("Backend not found: {}", self.db_name))?
+            .with_writer(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO node_types(uid, type_name) VALUES (?1, ?2)",
+                    rusqlite::params![uid as i64, type_name],
+                )?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
         // 4. Link New Inverses
         for info in inverses {
             if let Some(val) = fields.get(&info.field) {
@@ -2288,6 +2665,17 @@ impl SqliteResolver {
         self.storage
             .remove(&self.db_name, &type_key)
             .map_err(|e| e.to_string())?;
+        if let Some(backend) = self.storage.backends.get(&self.db_name) {
+            backend
+                .with_writer(|conn| {
+                    conn.execute(
+                        "DELETE FROM node_types WHERE uid = ?1",
+                        rusqlite::params![uid as i64],
+                    )?;
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+        }
 
         // 5. Remove Vector Data (Soft Delete)
         // We delete indiscriminately; if no vector existed, it's a safe no-op.
@@ -2420,6 +2808,36 @@ impl SqliteResolver {
 }
 
 impl SqliteResolver {
+    fn upsert_node_type_index(&self, uid: u64, type_name: &str) -> Result<(), String> {
+        self.storage
+            .backends
+            .get(&self.db_name)
+            .ok_or_else(|| format!("Backend not found: {}", self.db_name))?
+            .with_writer(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO node_types(uid, type_name) VALUES (?1, ?2)",
+                    rusqlite::params![uid as i64, type_name],
+                )?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    fn remove_node_type_index(&self, uid: u64) -> Result<(), String> {
+        self.storage
+            .backends
+            .get(&self.db_name)
+            .ok_or_else(|| format!("Backend not found: {}", self.db_name))?
+            .with_writer(|conn| {
+                conn.execute(
+                    "DELETE FROM node_types WHERE uid = ?1",
+                    rusqlite::params![uid as i64],
+                )?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+    }
+
     fn resolve_list_internal(
         &self,
         parent_uid: u64,
@@ -2463,7 +2881,11 @@ impl SqliteResolver {
 
         let batches = match built.root.execute(&mut ctx) {
             crate::query_planner::operators::FlowResult::Rows(batches) => batches,
-            _ => Vec::new(),
+            crate::query_planner::operators::FlowResult::Error(error) => {
+                return Err(error.to_string())
+            }
+            crate::query_planner::operators::FlowResult::Break
+            | crate::query_planner::operators::FlowResult::Continue => Vec::new(),
         };
         let uids: Vec<u64> = batches
             .into_iter()
@@ -2515,7 +2937,6 @@ impl SqliteResolver {
         Ok(uids)
     }
 
-
     /// Collect every text-search predicate from a GraphQL filter map.
     ///
     /// Replaces the legacy first-match `detect_text_search`, whose HashMap
@@ -2548,9 +2969,7 @@ impl SqliteResolver {
                 }
             }
             let strategy_override: Option<String> = match obj.get("strategy") {
-                Some(Value::String(s)) if VALID_STRATEGIES.contains(&s.as_str()) => {
-                    Some(s.clone())
-                }
+                Some(Value::String(s)) if VALID_STRATEGIES.contains(&s.as_str()) => Some(s.clone()),
                 _ => None,
             };
             for (op_key, strategy, require_all) in TEXT_OPS {
@@ -2599,6 +3018,37 @@ impl SqliteResolver {
         >,
         cache: Option<&RequestCache>,
     ) -> Vec<u64> {
+        self.scan_nodes_internal_result(
+            type_name,
+            filter,
+            sort,
+            first,
+            after,
+            offset,
+            uniques,
+            near_vector,
+            query_metadata,
+            cache,
+        )
+        .unwrap_or_default()
+    }
+
+    fn scan_nodes_internal_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        sort: std::collections::HashMap<String, Value>,
+        first: Option<usize>,
+        after: Option<String>,
+        offset: Option<usize>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &std::collections::HashMap<
+            String,
+            crate::engine::resolver::QueryTypeMetadata,
+        >,
+        cache: Option<&RequestCache>,
+    ) -> Result<Vec<u64>, String> {
         let start = std::time::Instant::now();
         let mut filter = filter;
         let text_specs = Self::collect_text_specs(&mut filter);
@@ -2645,7 +3095,11 @@ impl SqliteResolver {
 
         let batches = match built.root.execute(&mut ctx) {
             crate::query_planner::operators::FlowResult::Rows(batches) => batches,
-            _ => Vec::new(),
+            crate::query_planner::operators::FlowResult::Error(error) => {
+                return Err(error.to_string())
+            }
+            crate::query_planner::operators::FlowResult::Break
+            | crate::query_planner::operators::FlowResult::Continue => Vec::new(),
         };
         // Search scans record relevance scores in the exec context; hand them
         // to the request cache so the virtual `_score` field can resolve them.
@@ -2712,7 +3166,7 @@ impl SqliteResolver {
             );
         }
 
-        uids
+        Ok(uids)
     }
 
     /// Legacy count dispatcher kept public for the Phase-1 parity bridge/tests.
@@ -2726,8 +3180,31 @@ impl SqliteResolver {
             String,
             crate::engine::resolver::QueryTypeMetadata,
         >,
-        _cache: Option<&RequestCache>,
+        cache: Option<&RequestCache>,
     ) -> usize {
+        self.count_nodes_internal_result(
+            type_name,
+            filter,
+            uniques,
+            near_vector,
+            query_metadata,
+            cache,
+        )
+        .unwrap_or_default()
+    }
+
+    fn count_nodes_internal_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &std::collections::HashMap<
+            String,
+            crate::engine::resolver::QueryTypeMetadata,
+        >,
+        _cache: Option<&RequestCache>,
+    ) -> Result<usize, String> {
         let start = std::time::Instant::now();
         let mut filter = filter;
         let text_specs = Self::collect_text_specs(&mut filter);
@@ -2737,11 +3214,11 @@ impl SqliteResolver {
         // O(prefix) SQL counter without assembling a pipeline.
         if filter.is_empty() && near_vector.is_none() && !has_text_search {
             if let Some((main_ks, _)) = self.storage.get_database(&self.db_name) {
-                return main_ks
+                return Ok(main_ks
                     .count_prefix(&Codec::encode_type_prefix(type_name))
-                    .unwrap_or(0);
+                    .unwrap_or(0));
             }
-            return 0;
+            return Ok(0);
         }
 
         let candidate_start = std::time::Instant::now();
@@ -2769,8 +3246,9 @@ impl SqliteResolver {
 
         // Stage 3.2: counting flows through the hash-aggregate operator
         // (`count(Int(1))`, no grouping) over the same source pipeline, so
-        // counts and scans share one execution model. Aggregating a constant
-        // cannot fail; any upstream pipeline error keeps the legacy `0`.
+        // counts and scans share one execution model. Propagate upstream
+        // planner/storage errors so GraphQL can distinguish unavailable search
+        // indexes from a genuine zero count.
         let aggregate = {
             use crate::query_planner::function::default_aggregate_registry;
             use crate::query_planner::ir::{LogicalExpr, QueryValue};
@@ -2780,8 +3258,7 @@ impl SqliteResolver {
                     .get("count")
                     .expect("count builtin registered"),
                 arg: Some(
-                    compile_arc(&LogicalExpr::Value(QueryValue::Int(1)))
-                        .expect("literal compiles"),
+                    compile_arc(&LogicalExpr::Value(QueryValue::Int(1))).expect("literal compiles"),
                 ),
                 alias: "count".to_string(),
             };
@@ -2796,7 +3273,11 @@ impl SqliteResolver {
             crate::query_planner::operators::FlowResult::Rows(_) => {
                 aggregate.first_count().unwrap_or(0) as usize
             }
-            _ => 0,
+            crate::query_planner::operators::FlowResult::Error(error) => {
+                return Err(error.to_string())
+            }
+            crate::query_planner::operators::FlowResult::Break
+            | crate::query_planner::operators::FlowResult::Continue => 0,
         };
 
         crate::query_planner::debug_capture::record(
@@ -2837,7 +3318,7 @@ impl SqliteResolver {
             );
         }
 
-        count
+        Ok(count)
     }
 
     fn query_value_facet_label(v: &crate::query_planner::QueryValue) -> String {
@@ -2869,6 +3350,29 @@ impl SqliteResolver {
             crate::engine::resolver::QueryTypeMetadata,
         >,
     ) -> Vec<(String, i64)> {
+        self.facet_nodes_internal_result(
+            type_name,
+            filter,
+            group_field,
+            limit,
+            uniques,
+            query_metadata,
+        )
+        .unwrap_or_default()
+    }
+
+    fn facet_nodes_internal_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        group_field: &str,
+        limit: Option<usize>,
+        uniques: &[String],
+        query_metadata: &std::collections::HashMap<
+            String,
+            crate::engine::resolver::QueryTypeMetadata,
+        >,
+    ) -> Result<Vec<(String, i64)>, String> {
         let start = std::time::Instant::now();
         let mut filter = filter;
         let text_specs = Self::collect_text_specs(&mut filter);
@@ -2905,15 +3409,13 @@ impl SqliteResolver {
                 .get("count")
                 .expect("count builtin registered"),
             arg: Some(
-                compile_arc(&LogicalExpr::Value(QueryValue::Int(1)))
-                    .expect("literal compiles"),
+                compile_arc(&LogicalExpr::Value(QueryValue::Int(1))).expect("literal compiles"),
             ),
             alias: "count".to_string(),
         };
         let group_expr = compile_arc(&LogicalExpr::Field(FieldPath::field(group_field)))
             .expect("field group key compiles");
-        let aggregate =
-            HashAggregateOperator::new(built.root, vec![spec], vec![group_expr]);
+        let aggregate = HashAggregateOperator::new(built.root, vec![spec], vec![group_expr]);
         use crate::query_planner::operators::ExecOperator;
         let mut facets: Vec<(String, i64)> = match aggregate.execute(&mut ctx) {
             crate::query_planner::operators::FlowResult::Rows(_) => aggregate
@@ -2932,7 +3434,11 @@ impl SqliteResolver {
                     (value, count)
                 })
                 .collect(),
-            _ => Vec::new(),
+            crate::query_planner::operators::FlowResult::Error(error) => {
+                return Err(error.to_string())
+            }
+            crate::query_planner::operators::FlowResult::Break
+            | crate::query_planner::operators::FlowResult::Continue => Vec::new(),
         };
 
         metrics::counter!("vardadb_planner_access_total", "shape" => format!("facet_{}", built.shape))
@@ -2951,7 +3457,7 @@ impl SqliteResolver {
                 start.elapsed().as_millis(),
             );
         }
-        facets
+        Ok(facets)
     }
 }
 
@@ -3088,7 +3594,15 @@ impl Resolver for SqliteResolver {
         tokens: usize,
     ) -> Option<String> {
         SqliteResolver::snippet_for_uid(
-            self, uid, table, index_field, match_expr, before, after, ellipsis, tokens,
+            self,
+            uid,
+            table,
+            index_field,
+            match_expr,
+            before,
+            after,
+            ellipsis,
+            tokens,
         )
     }
 
@@ -3229,6 +3743,65 @@ impl Resolver for SqliteResolver {
         )
     }
 
+    fn scan_nodes_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        sort: std::collections::HashMap<String, Value>,
+        first: Option<usize>,
+        after: Option<String>,
+        offset: Option<usize>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &std::collections::HashMap<
+            String,
+            crate::engine::resolver::QueryTypeMetadata,
+        >,
+    ) -> Result<Vec<u64>, String> {
+        self.scan_nodes_internal_result(
+            type_name,
+            filter,
+            sort,
+            first,
+            after,
+            offset,
+            uniques,
+            near_vector,
+            query_metadata,
+            None,
+        )
+    }
+
+    fn scan_nodes_with_cache_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        sort: std::collections::HashMap<String, Value>,
+        first: Option<usize>,
+        after: Option<String>,
+        offset: Option<usize>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &std::collections::HashMap<
+            String,
+            crate::engine::resolver::QueryTypeMetadata,
+        >,
+        cache: &RequestCache,
+    ) -> Result<Vec<u64>, String> {
+        self.scan_nodes_internal_result(
+            type_name,
+            filter,
+            sort,
+            first,
+            after,
+            offset,
+            uniques,
+            near_vector,
+            query_metadata,
+            Some(cache),
+        )
+    }
+
     fn count_nodes(
         &self,
         type_name: &str,
@@ -3272,6 +3845,49 @@ impl Resolver for SqliteResolver {
         )
     }
 
+    fn count_nodes_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &std::collections::HashMap<
+            String,
+            crate::engine::resolver::QueryTypeMetadata,
+        >,
+    ) -> Result<usize, String> {
+        self.count_nodes_internal_result(
+            type_name,
+            filter,
+            uniques,
+            near_vector,
+            query_metadata,
+            None,
+        )
+    }
+
+    fn count_nodes_with_cache_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        uniques: &[String],
+        near_vector: Option<Vec<f64>>,
+        query_metadata: &std::collections::HashMap<
+            String,
+            crate::engine::resolver::QueryTypeMetadata,
+        >,
+        cache: &RequestCache,
+    ) -> Result<usize, String> {
+        self.count_nodes_internal_result(
+            type_name,
+            filter,
+            uniques,
+            near_vector,
+            query_metadata,
+            Some(cache),
+        )
+    }
+
     fn facet_nodes(
         &self,
         type_name: &str,
@@ -3284,6 +3900,20 @@ impl Resolver for SqliteResolver {
         >,
     ) -> Vec<(String, i64)> {
         self.facet_nodes_internal(type_name, filter, group_field, limit, &[], query_metadata)
+    }
+
+    fn facet_nodes_result(
+        &self,
+        type_name: &str,
+        filter: std::collections::HashMap<String, Value>,
+        group_field: &str,
+        limit: Option<usize>,
+        query_metadata: &std::collections::HashMap<
+            String,
+            crate::engine::resolver::QueryTypeMetadata,
+        >,
+    ) -> Result<Vec<(String, i64)>, String> {
+        self.facet_nodes_internal_result(type_name, filter, group_field, limit, &[], query_metadata)
     }
 
     fn update_node(
