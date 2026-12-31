@@ -114,6 +114,10 @@ harness = false
 name = "planner_bench"
 harness = false
 
+[[bench]]
+name = "search_bench"
+harness = false
+
 [profile.release]
 lto = true
 codegen-units = 1

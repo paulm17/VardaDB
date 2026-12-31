@@ -34,7 +34,7 @@ The suite needs `varda_db_data/archondb.db` (git-ignored) and the schema in
 | 4 nested relation LOW | `04_nested_relation_low/translation_chapters_number_eq` | legacy log.txt context: Chapter ~2590 ms |
 | 5 nested relation MED | `05_nested_relation_wide/chapter_verses_number_eq` | wide parent set; log.txt Verse ~7780 ms |
 | 6 text search | `06_text_search/chunk_text_alloftext` | FTS tables EMPTY in this dataset (archon indexed externally via tantivy) — measures empty-index no-op path only |
-| 7 vector search | *(skipped)* | `Storage::search_vectors` is non-namespaced; archon vectors live in unreadable side-files |
+| 7 vector search | see `search_bench` | `Storage::search_vectors` is non-namespaced; archon vectors live in unreadable side-files |
 | 8 edge fanout | `08_edge_fetch/chapter_to_verses` | resolve_list inverse-edge fetch (~42 rows avg) |
 | 9 counts | `09_count/*` | prefix fast path vs filtered pipeline (`chapters_filtered_pipeline` uses `number ge 15`) |
 | 10 aggregation | `10_aggregate/sum_chapter_number` | HashAggregateOperator over FullTypeScan |
@@ -91,6 +91,46 @@ re-recorded after that rerun, so it was not part of the check in its current for
 | `09_count/chapters_filtered_pipeline` | 1.68 ms |
 | `10_aggregate/sum_chapter_number` | 4.44 ms |
 | `11_graphql_e2e/nested_translation_chapters_verses` | 482.9 µs |
+
+## Search suite (`search_bench`)
+
+ArchonDB's search indexes are empty, so search is measured separately by
+`benches/search_bench.rs`. It generates a deterministic corpus in a temp
+directory (10,000 `Doc` + 10,000 `Note` rows with 40-word bodies, and 10,000
+1024-dim vectors) and needs no external data. Results are checked against known
+answers before timing. A run takes about 75 seconds.
+
+```sh
+cargo bench --bench search_bench -- --save-baseline main
+cargo bench --bench search_bench -- --baseline main
+```
+
+Medians, 2026-12-31, same machine and load as above. An immediate rerun stayed
+within ~3.5% on every scenario.
+
+| Scenario | Median |
+|---|---:|
+| `text/common_first10` (5,000 matches) | 7.56 ms |
+| `text/rare_first10` (50 matches) | 116 µs |
+| `text/all_terms_first10` | 2.19 ms |
+| `text/any_term_first10` | 1.79 ms |
+| `text/filter_10pct_first10` | 24.0 ms |
+| `text/filter_90pct_first10` | 220.8 ms |
+| `text/common_count` | 10.7 ms |
+| `vector/knn_10` | 9.93 ms |
+| `vector/knn_100` | 10.6 ms |
+| `hybrid/rare_k10` | 11.3 ms |
+| `search_graphql/text_filter_10pct` | 24.3 ms |
+| `search_graphql/hybrid_k10` | 11.6 ms |
+| `write/create_indexed_at_20k` | 8.13 ms |
+
+Known costs these numbers expose:
+
+- **Text search with a broad filter** is ~29x slower than the same search
+  unfiltered, and gets slower as the filter matches more rows.
+- **Indexing a text field** looks up old rows by `uid`, which is `UNINDEXED` in
+  the FTS tables, so each write scans the whole table (three times per indexed
+  field and strategy) and slows down as the table grows.
 
 ## Semi-join nested-filter cutover
 
