@@ -981,9 +981,14 @@ impl SqliteResolver {
         Ok(best)
     }
 
-    /// Run ranked FTS against a bounded candidate UID set. SQLite limits a
-    /// single statement's bind parameters, so candidates are queried in
-    /// chunks and the BM25 rows are merged before applying `k`.
+    /// Run ranked FTS against a candidate UID set, best match first and ties by
+    /// ascending UID.
+    ///
+    /// Two strategies return the same rows. Naming every candidate in the FTS
+    /// query costs far more per candidate than reading one ranked match costs,
+    /// but its cost does not depend on how common the search terms are. So name
+    /// the candidates only when they are few relative to the matching rows, and
+    /// otherwise read the ranked matches and keep those in the set.
     pub fn search_text_bm25_for_uids(
         &self,
         query: &str,
@@ -993,19 +998,137 @@ impl SqliteResolver {
         k: usize,
         require_all: bool,
     ) -> anyhow::Result<Vec<(u64, f64)>> {
-        const UID_CHUNK: usize = 800;
+        /// Measured cost of naming one candidate relative to reading one match.
+        const MATCHES_PER_CANDIDATE: usize = 20;
+        if k == 0 || candidate_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let started = std::time::Instant::now();
-        let table = Self::fts_scope_route(strategy);
-        let plain = matches!(strategy, "term" | "trigram");
-        let index_field = if plain {
-            field.to_string()
-        } else {
-            format!("{}.{}", field, strategy)
-        };
+        let index_field = Self::fts_index_field(field, strategy);
         let Some(fts_query) = crate::bridge::fts_query::build_fts_match_query(query, require_all)
         else {
             return Ok(Vec::new());
         };
+        let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
+        let conn = backend.get_reader().map_err(|error| {
+            anyhow::anyhow!(
+                "scoped text search unavailable for database '{}': unable to open reader: {error}",
+                self.db_name
+            )
+        })?;
+        let filter_matches =
+            Self::fts_matches_at_most(
+                &conn,
+                strategy,
+                &fts_query,
+                candidate_ids.len().saturating_mul(MATCHES_PER_CANDIDATE),
+            )
+            .and_then(|few_matches| {
+                few_matches
+                    .then(|| {
+                        Self::ranked_matches_in_set(
+                            &conn,
+                            strategy,
+                            &fts_query,
+                            &index_field,
+                            candidate_ids,
+                            k,
+                        )
+                    })
+                    .transpose()
+            });
+        backend.return_reader(conn);
+        let filter_matches = filter_matches.map_err(|error| {
+            anyhow::anyhow!(
+                "scoped text search failed for database '{}' (field={index_field}): {error}",
+                self.db_name
+            )
+        })?;
+        if let Some(rows) = filter_matches {
+            return Ok(rows);
+        }
+        self.search_text_bm25_naming_uids(
+            &fts_query,
+            &index_field,
+            strategy,
+            candidate_ids,
+            k,
+            started,
+        )
+    }
+
+    /// Whether at most `limit` rows match, across all fields and types.
+    /// Stops counting at the limit and does not rank or read any text.
+    fn fts_matches_at_most(
+        conn: &rusqlite::Connection,
+        strategy: &str,
+        fts_query: &str,
+        limit: usize,
+    ) -> anyhow::Result<bool> {
+        let (table, _) = Self::fts_route(strategy);
+        let found: i64 = conn
+            .prepare_cached(&format!(
+                "SELECT count(*) FROM (SELECT 1 FROM {table} WHERE text_content MATCH ?1 LIMIT ?2)"
+            ))?
+            .query_row(
+                rusqlite::params![fts_query, i64::try_from(limit)?.saturating_add(1)],
+                |row| row.get(0),
+            )?;
+        Ok(found as usize <= limit)
+    }
+
+    /// Read matches best first, keeping those in `candidate_ids`, until `k`.
+    fn ranked_matches_in_set(
+        conn: &rusqlite::Connection,
+        strategy: &str,
+        fts_query: &str,
+        index_field: &str,
+        candidate_ids: &[crate::query_planner::ir::EntityId],
+        k: usize,
+    ) -> anyhow::Result<Vec<(u64, f64)>> {
+        let (table, _) = Self::fts_route(strategy);
+        let allowed: std::collections::HashSet<u64> =
+            candidate_ids.iter().map(|id| id.uid).collect();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT CAST(uid AS INTEGER), bm25({table}) FROM {table} \
+             WHERE text_content MATCH ?1 AND field = ?2 ORDER BY rank"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params![fts_query, index_field])?;
+        let mut out: Vec<(u64, f64)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let score = -row.get::<_, f64>(1)?;
+            // Read past `k` through any tie so the UID order below decides it.
+            if out.len() >= k && out.last().is_some_and(|(_, last)| score < *last) {
+                break;
+            }
+            let uid = row.get::<_, i64>(0)? as u64;
+            if allowed.contains(&uid) {
+                out.push((uid, score));
+            }
+        }
+        Self::sort_ranked(&mut out);
+        out.truncate(k);
+        Ok(out)
+    }
+
+    /// Best score first, ties by ascending UID.
+    fn sort_ranked(rows: &mut [(u64, f64)]) {
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    /// Ranked search that names every candidate UID in the FTS query. The
+    /// query is split into chunks and the rows merged before applying `k`.
+    fn search_text_bm25_naming_uids(
+        &self,
+        fts_query: &str,
+        index_field: &str,
+        strategy: &str,
+        candidate_ids: &[crate::query_planner::ir::EntityId],
+        k: usize,
+        started: std::time::Instant,
+    ) -> anyhow::Result<Vec<(u64, f64)>> {
+        const UID_CHUNK: usize = 800;
+        let table = Self::fts_scope_route(strategy);
         let backend = self.storage.backends.get(&self.db_name).unwrap().clone();
         backend.wait_for_fts_scope_index()?;
         let conn = backend.get_reader().map_err(|error| {
@@ -1026,9 +1149,10 @@ impl SqliteResolver {
                 .collect::<Vec<_>>()
                 .join(" OR ");
             let scoped_query = format!("uid:({uid_terms}) AND text_content:({fts_query})");
+            // Weight only the text column: a UID match must not affect relevance.
             let sql = format!(
-                "SELECT uid, bm25({table}) FROM {table} \
-                 WHERE {table} MATCH ?1 AND field = ?2 ORDER BY rank LIMIT ?3"
+                "SELECT uid, bm25({table}, 0.0, 0.0, 1.0) AS score FROM {table} \
+                 WHERE {table} MATCH ?1 AND field = ?2 ORDER BY score LIMIT ?3"
             );
             let mut stmt = conn.prepare(&sql).map_err(|error| {
                 anyhow::anyhow!(
@@ -1081,11 +1205,7 @@ impl SqliteResolver {
             }
         }
         backend.return_reader(conn);
-        merged.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        Self::sort_ranked(&mut merged);
         merged.truncate(k);
         if crate::debug_logging() {
             println!(

@@ -835,3 +835,74 @@ async fn text_index_rewrites_leave_no_stale_rows() {
         }
     }
 }
+
+/// Searching within a candidate set must return exactly the candidates that a
+/// plain search finds, with matching relevance, whichever strategy is used.
+#[tokio::test(flavor = "multi_thread")]
+async fn candidate_scoped_search_matches_plain_search() {
+    use std::collections::{HashMap, HashSet};
+    use vardadb::engine::resolver::Resolver;
+    use vardadb::query_planner::ir::EntityId;
+
+    const ROWS: usize = 1_200;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let resolver = SqliteResolver::new(storage, "default");
+    let search_fields = HashMap::from([("title".to_string(), vec!["fulltext".to_string()])]);
+    let uids: Vec<u64> = (0..ROWS)
+        .map(|i| {
+            // Varying term counts and lengths give a spread of scores and ties.
+            let mut text = format!("filler{} ", i % 7).repeat(1 + i % 5);
+            text.push_str(&"common ".repeat(1 + i % 3));
+            if i % 100 == 0 {
+                text.push_str("scarce");
+            }
+            let fields =
+                HashMap::from([("title".to_string(), async_graphql::Value::String(text))]);
+            resolver
+                .create_node("Post", fields, &[], &[], &search_fields, None)
+                .unwrap()
+        })
+        .collect();
+
+    // "common" matches every row, so 3 and 40 candidates name the UIDs while
+    // the larger sets, and every "scarce" search, filter the ranked matches.
+    for term in ["common", "scarce"] {
+        let plain = resolver.search_text_bm25(term, "title", "fulltext", ROWS, true);
+        assert_eq!(plain.len(), if term == "common" { ROWS } else { 12 });
+        let plain_scores: HashMap<u64, f64> = plain.iter().copied().collect();
+
+        for step in [1, 2, 30, 400] {
+            let ids: Vec<EntityId> = uids.iter().step_by(step).map(|u| EntityId::new(*u)).collect();
+            let allowed: HashSet<u64> = ids.iter().map(|id| id.uid).collect();
+            let expected: HashSet<u64> =
+                plain_scores.keys().copied().filter(|u| allowed.contains(u)).collect();
+
+            let search = |k| {
+                resolver
+                    .search_text_bm25_for_uids(term, "title", "fulltext", &ids, k, true)
+                    .unwrap()
+            };
+            let all = search(usize::MAX);
+            assert_eq!(all.len(), expected.len(), "{term}/{step}: duplicates or misses");
+            assert_eq!(all.iter().map(|r| r.0).collect::<HashSet<_>>(), expected);
+            for pair in all.windows(2) {
+                assert!(
+                    pair[0].1 > pair[1].1 || (pair[0].1 == pair[1].1 && pair[0].0 < pair[1].0),
+                    "{term}/{step}: not ordered by score then uid"
+                );
+            }
+            for (uid, score) in &all {
+                let plain = plain_scores[uid];
+                // The UID column adds one token to each mirrored row's length,
+                // so scores there are close rather than identical.
+                assert!(
+                    (score - plain).abs() <= plain.abs() * 0.1 + 1e-9,
+                    "{term}/{step}: score {score} vs {plain}"
+                );
+            }
+            assert_eq!(search(5), all[..all.len().min(5)], "{term}/{step}: page differs");
+            assert!(search(0).is_empty());
+        }
+    }
+}

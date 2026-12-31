@@ -114,13 +114,13 @@ within ~3.5% on every scenario.
 | `text/rare_first10` (50 matches) | 116 µs |
 | `text/all_terms_first10` | 2.19 ms |
 | `text/any_term_first10` | 1.79 ms |
-| `text/filter_10pct_first10` | 24.0 ms |
-| `text/filter_90pct_first10` | 220.8 ms |
+| `text/filter_10pct_first10` | 16.1 ms (24.0 ms before the filter fix below) |
+| `text/filter_90pct_first10` | 25.8 ms (220.8 ms before the filter fix below) |
 | `text/common_count` | 10.7 ms |
 | `vector/knn_10` | 9.93 ms |
 | `vector/knn_100` | 10.6 ms |
 | `hybrid/rare_k10` | 11.3 ms |
-| `search_graphql/text_filter_10pct` | 24.3 ms |
+| `search_graphql/text_filter_10pct` | 17.0 ms (24.3 ms before the filter fix below) |
 | `search_graphql/hybrid_k10` | 11.6 ms |
 | `write/create_indexed_at_20k` | 324 µs (8.13 ms before the lookup fix below) |
 | `write/bulk_1000_indexed` (1,000 records per batch) | 99 ms |
@@ -129,8 +129,11 @@ Known costs these numbers expose:
 
 - **Text searches without a page size stop at 10,000 matches**, so a count over
   more matching rows reports 10,000.
-- **Text search with a broad filter** is ~29x slower than the same search
-  unfiltered, and gets slower as the filter matches more rows.
+- **Text search with a filter** picks a strategy per query. Naming each filtered
+  row in the FTS query costs ~45 µs per row; reading ranked matches and keeping
+  the filtered ones costs ~2 µs per match. The second is used unless matches
+  outnumber filtered rows by more than 20 to 1. It still reads every match, as
+  the planner does not pass the page size down to a filtered text search.
 - **Indexing a trigram field** still scans the whole FTS table once per write to
   find old rows by `uid`. `term` and `fulltext` fields look them up through the
   `fts_scope_*` tables instead, once that migration is complete.
