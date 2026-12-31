@@ -1,6 +1,6 @@
 use anyhow::Result;
 use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
+    password_hash::PasswordHasher,
     Argon2,
 };
 use axum::{
@@ -56,9 +56,8 @@ pub async fn reset_password_handler(
     }
 
     // Hash the new password
-    let salt = SaltString::generate(&mut OsRng);
     let hashed_password = Argon2::default()
-        .hash_password(body.password.as_bytes(), &salt)
+        .hash_password(body.password.as_bytes())
         .map_err(|e| {
             tracing::error!("Error while hashing password: {}", e);
             (

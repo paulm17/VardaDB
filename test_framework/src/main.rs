@@ -242,8 +242,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Generate or use provided seed
     let seed = cli.seed.unwrap_or_else(|| {
-        use rand::Rng;
-        rand::thread_rng().gen()
+        use rand::RngExt;
+        rand::rng().random()
     });
 
     print_banner(seed);

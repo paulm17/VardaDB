@@ -38,7 +38,8 @@ pub fn generate_paseto_token(
         TokenKind::Refresh => &state.refresh_key,
     };
 
-    let private_key = PasetoAsymmetricPrivateKey::<V4, Public>::from(key_bytes.as_slice());
+    let key = Key::<64>::from(*key_bytes);
+    let private_key = PasetoAsymmetricPrivateKey::<V4, Public>::from(&key);
 
     let token_uuid = Uuid::new_v4();
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;

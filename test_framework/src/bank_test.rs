@@ -102,15 +102,15 @@ async fn execute_bank_test(
         }
 
         // Pick random sender and recipient
-        let sender_idx = rng.gen_range(0..state.account_ids.len());
-        let mut recipient_idx = rng.gen_range(0..state.account_ids.len());
+        let sender_idx = rng.random_range(0..state.account_ids.len());
+        let mut recipient_idx = rng.random_range(0..state.account_ids.len());
         while recipient_idx == sender_idx {
-            recipient_idx = rng.gen_range(0..state.account_ids.len());
+            recipient_idx = rng.random_range(0..state.account_ids.len());
         }
 
         let sender_id = &state.account_ids[sender_idx];
         let recipient_id = &state.account_ids[recipient_idx];
-        let amount: i64 = rng.gen_range(1..config.transfer_amount_max);
+        let amount: i64 = rng.random_range(1..config.transfer_amount_max);
 
         // Execute transfer
         if let Ok(_) = execute_transfer(&harness, sender_id, recipient_id, amount).await {
@@ -134,7 +134,7 @@ async fn setup_bank(
     let mut total: i64 = 0;
 
     for i in 0..config.num_accounts {
-        let balance: i64 = rng.gen_range(1..config.initial_balance_max);
+        let balance: i64 = rng.random_range(1..config.initial_balance_max);
         total += balance;
 
         let mutation = format!(

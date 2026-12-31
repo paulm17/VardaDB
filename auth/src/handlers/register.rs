@@ -1,6 +1,6 @@
 use anyhow::Result;
 use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
+    password_hash::PasswordHasher,
     Argon2,
 };
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
@@ -48,9 +48,8 @@ pub async fn register_user_handler(
         ));
     }
 
-    let salt = SaltString::generate(&mut OsRng);
     let hashed_password = Argon2::default()
-        .hash_password(body.password.as_bytes(), &salt)
+        .hash_password(body.password.as_bytes())
         .map_err(|e| {
             tracing::error!("Error while hashing password: {}", e);
             (
@@ -63,7 +62,7 @@ pub async fn register_user_handler(
         })
         .map(|hash| hash.to_string())?;
 
-    let user_id = Ulid::new().to_string();
+    let user_id = Ulid::generate().to_string();
     let timestamp = Utc::now().timestamp();
 
     let new_user = UserRecord {

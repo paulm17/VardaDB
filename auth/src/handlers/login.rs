@@ -1,6 +1,6 @@
 use anyhow::Result;
 use argon2::{
-    password_hash::{PasswordHash, PasswordVerifier},
+    password_hash::{phc::PasswordHash, PasswordVerifier},
     Argon2,
 };
 use axum::{
@@ -113,14 +113,14 @@ pub async fn login_user_handler(
 
     // Save tokens in Fjall store (so we can revoke them if needed/ttl check)
     let access_token_record = TokenRecord {
-        id: Ulid::new().to_string(),
+        id: Ulid::generate().to_string(),
         user_id: user.id.clone(),
         token_uuid: access_token_details.token_uuid.to_string(),
         expires_at: access_token_details.expires_in,
     };
 
     let refresh_token_record = TokenRecord {
-        id: Ulid::new().to_string(),
+        id: Ulid::generate().to_string(),
         user_id: user.id.clone(),
         token_uuid: refresh_token_details.token_uuid.to_string(),
         expires_at: refresh_token_details.expires_in,

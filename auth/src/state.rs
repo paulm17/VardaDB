@@ -1,5 +1,5 @@
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -115,7 +115,7 @@ impl AuthState {
     }
 
     fn generate_and_save_key(kv: &dyn KvStore, key_name: &str) -> [u8; 64] {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let key_bytes = signing_key.to_keypair_bytes();
         let _ = kv.kv_insert(key_name.as_bytes(), &key_bytes);
         key_bytes

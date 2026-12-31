@@ -30,7 +30,7 @@ impl R2SyncWorker {
             match Operator::new(builder) {
                 Ok(op) => {
                     tracing::info!("R2/S3 OpenDAL operator initialized successfully");
-                    Some(op.finish())
+                    Some(op)
                 }
                 Err(e) => {
                     tracing::error!("Failed to initialize R2 OpenDAL operator: {}", e);

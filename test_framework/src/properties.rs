@@ -140,7 +140,7 @@ pub async fn run_property_tests(runner: &mut TestRunner, seed: u64, iterations: 
 fn random_string(rng: &mut ChaCha8Rng, len: usize) -> String {
     (0..len)
         .map(|_| {
-            let idx = rng.gen_range(0..26);
+            let idx = rng.random_range(0..26);
             (b'a' + idx) as char
         })
         .collect()
@@ -161,7 +161,7 @@ async fn test_insert_then_select(rng: &mut ChaCha8Rng, iterations: usize) -> Res
 
     for _ in 0..iterations {
         let name = random_string(rng, 10);
-        let value: i32 = rng.gen_range(1..10000);
+        let value: i32 = rng.random_range(1..10000);
 
         // Insert
         let create_mutation = format!(
@@ -246,7 +246,7 @@ async fn test_read_your_writes(rng: &mut ChaCha8Rng, iterations: usize) -> Resul
 
     for _ in 0..iterations {
         let data = random_string(rng, 20);
-        let count: i32 = rng.gen_range(1..1000000);
+        let count: i32 = rng.random_range(1..1000000);
 
         // Write
         let create_mutation = format!(

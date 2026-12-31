@@ -99,19 +99,19 @@ impl FaultInjector {
 
     /// Check if the current operation should fail
     pub fn should_fail(&mut self) -> bool {
-        self.rng.gen::<f32>() < self.config.storage_fail_rate
+        self.rng.random::<f32>() < self.config.storage_fail_rate
     }
 
     /// Check if a network partition should occur
     pub fn should_partition(&mut self) -> bool {
-        self.rng.gen::<f32>() < self.config.network_partition_rate
+        self.rng.random::<f32>() < self.config.network_partition_rate
     }
 
     /// Get a random delay for a message
     pub fn get_delay(&mut self) -> u64 {
         let (min, max) = self.config.message_delay_range;
         if max > min {
-            self.rng.gen_range(min..max)
+            self.rng.random_range(min..max)
         } else {
             min
         }
@@ -119,18 +119,18 @@ impl FaultInjector {
 
     /// Check if a message should be dropped
     pub fn should_drop(&mut self) -> bool {
-        self.rng.gen::<f32>() < self.config.message_drop_rate
+        self.rng.random::<f32>() < self.config.message_drop_rate
     }
 
     /// Check if clock skew should be injected
     pub fn should_skew_clock(&mut self) -> bool {
-        self.rng.gen::<f32>() < self.config.clock_skew_rate
+        self.rng.random::<f32>() < self.config.clock_skew_rate
     }
 
     /// Get a random clock skew value (in microseconds)
     pub fn get_clock_skew(&mut self) -> i64 {
         // Skew between -1 second and +1 second
-        self.rng.gen_range(-1_000_000..1_000_000)
+        self.rng.random_range(-1_000_000..1_000_000)
     }
 
     /// Update partition state at a given tick
@@ -144,7 +144,7 @@ impl FaultInjector {
         if !self.in_partition && self.should_partition() {
             self.in_partition = true;
             // Partition lasts 10-100 ticks
-            self.partition_end_tick = current_tick + self.rng.gen_range(10..100);
+            self.partition_end_tick = current_tick + self.rng.random_range(10..100);
         }
     }
 

@@ -160,7 +160,7 @@ impl Simulator {
     /// Generate a plan of random interactions
     fn generate_plan(&mut self, interactions: usize) {
         for i in 0..interactions {
-            let delay = self.rng.gen_range(0..10);
+            let delay = self.rng.random_range(0..10);
             let event = self.random_event();
             self.schedule(i as u64 * 10 + delay, event);
 
@@ -173,7 +173,7 @@ impl Simulator {
 
     /// Generate a random event
     fn random_event(&mut self) -> SimEvent {
-        let event_type = self.rng.gen_range(0..10);
+        let event_type = self.rng.random_range(0..10);
 
         match event_type {
             0..=4 => {
@@ -183,9 +183,9 @@ impl Simulator {
                     fields: vec![
                         (
                             "name".to_string(),
-                            format!("\"Item{}\"", self.rng.gen::<u32>()),
+                            format!("\"Item{}\"", self.rng.random::<u32>()),
                         ),
-                        ("value".to_string(), self.rng.gen_range(1..1000).to_string()),
+                        ("value".to_string(), self.rng.random_range(1..1000).to_string()),
                     ],
                 }
             }
@@ -196,7 +196,7 @@ impl Simulator {
                         type_name,
                         id,
                         field: "value".to_string(),
-                        value: self.rng.gen_range(1..1000).to_string(),
+                        value: self.rng.random_range(1..1000).to_string(),
                     }
                 } else {
                     // Fallback to insert if no items exist
@@ -205,9 +205,9 @@ impl Simulator {
                         fields: vec![
                             (
                                 "name".to_string(),
-                                format!("\"Item{}\"", self.rng.gen::<u32>()),
+                                format!("\"Item{}\"", self.rng.random::<u32>()),
                             ),
-                            ("value".to_string(), self.rng.gen_range(1..1000).to_string()),
+                            ("value".to_string(), self.rng.random_range(1..1000).to_string()),
                         ],
                     }
                 }

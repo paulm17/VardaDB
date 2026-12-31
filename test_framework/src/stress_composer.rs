@@ -41,8 +41,8 @@ impl FieldType {
     fn random_value(&self, rng: &mut ChaCha8Rng) -> String {
         match self {
             FieldType::String => format!("\"{}\"", random_string(rng, 10)),
-            FieldType::Int => rng.gen_range(-1000..1000).to_string(),
-            FieldType::Boolean => if rng.gen() { "true" } else { "false" }.to_string(),
+            FieldType::Int => rng.random_range(-1000..1000).to_string(),
+            FieldType::Boolean => if rng.random() { "true" } else { "false" }.to_string(),
             FieldType::ID => format!("\"{}\"", random_string(rng, 8)),
         }
     }
@@ -120,7 +120,7 @@ async fn execute_stress_test(
     let mut created_ids: Vec<(String, String)> = Vec::new(); // (type_name, id)
 
     for _ in 0..config.num_operations {
-        let operation = rng.gen_range(0..4);
+        let operation = rng.random_range(0..4);
 
         match operation {
             0 => {
@@ -191,7 +191,7 @@ async fn execute_stress_test(
 fn random_string(rng: &mut ChaCha8Rng, len: usize) -> String {
     (0..len)
         .map(|_| {
-            let idx = rng.gen_range(0..26);
+            let idx = rng.random_range(0..26);
             (b'a' + idx) as char
         })
         .collect()
@@ -263,7 +263,7 @@ async fn execute_insert(
         }
 
         // Skip optional fields sometimes
-        if !field.required && rng.gen_bool(0.3) {
+        if !field.required && rng.random_bool(0.3) {
             continue;
         }
 

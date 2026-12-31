@@ -1,4 +1,4 @@
-use rand::RngCore;
+use rand::Rng;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use vardadb::storage::backend::Storage;
@@ -40,7 +40,7 @@ fn repro_flush_wal_truncation() {
             let key = format!("key_{}", i);
             // let value = vec![0u8; 1024 * 10]; // 10KB
             let mut value = vec![0u8; 1024 * 10];
-            rand::thread_rng().fill_bytes(&mut value);
+            rand::rng().fill_bytes(&mut value);
             items.push((i as u64, key.clone(), value.clone()));
 
             if items.len() >= 100 {

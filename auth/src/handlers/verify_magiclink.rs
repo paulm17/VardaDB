@@ -83,14 +83,14 @@ pub async fn verify_magiclink_code_handler(
         generate_paseto_token(&user_id, TokenKind::Refresh, &auth_state).unwrap();
 
     let access_token_record = TokenRecord {
-        id: Ulid::new().to_string(),
+        id: Ulid::generate().to_string(),
         user_id: user_id.clone(),
         token_uuid: access_token_details.token_uuid.to_string(),
         expires_at: access_token_details.expires_in,
     };
 
     let refresh_token_record = TokenRecord {
-        id: Ulid::new().to_string(),
+        id: Ulid::generate().to_string(),
         user_id: user_id.clone(),
         token_uuid: refresh_token_details.token_uuid.to_string(),
         expires_at: refresh_token_details.expires_in,

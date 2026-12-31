@@ -66,7 +66,7 @@ pub async fn generate_magiclink_handler(
     let expires = (Utc::now() + Duration::days(10)).timestamp();
 
     let confirmation = ConfirmationRecord {
-        id: Ulid::new().to_string(),
+        id: Ulid::generate().to_string(),
         user_id: user.id.clone(),
         code: code.clone(),
         redirect_to: Some(redirect_to.clone()),

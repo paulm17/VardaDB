@@ -6,14 +6,14 @@ use axum::{
     Json,
 };
 use chrono::{Duration, Utc};
-use rand::{distributions::Alphanumeric, Rng};
+use rand::{distr::Alphanumeric, RngExt};
 use ulid::Ulid;
 
 use crate::models::ForgotPasswordSchema;
 use crate::state::{ConfirmationFlow, ConfirmationRecord, UserRecord};
 
 pub fn generate_random_string() -> String {
-    rand::thread_rng()
+    rand::rng()
         .sample_iter(&Alphanumeric)
         .take(16)
         .map(char::from)
@@ -74,7 +74,7 @@ pub async fn forgot_password_handler(
     let expires = (Utc::now() + Duration::days(10)).timestamp();
 
     let confirmation = ConfirmationRecord {
-        id: Ulid::new().to_string(),
+        id: Ulid::generate().to_string(),
         user_id: user.id.clone(),
         code: code.clone(),
         redirect_to: Some(redirect_to),
