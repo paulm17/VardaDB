@@ -906,3 +906,122 @@ async fn candidate_scoped_search_matches_plain_search() {
         }
     }
 }
+
+/// Paging, sorting and counting must cover every match and only matches.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_search_pages_sorts_and_counts_every_match() {
+    use std::collections::HashMap;
+    use vardadb::engine::resolver::Resolver;
+
+    const MATCHES: usize = 300;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let schema = Schema::load_from_sdl(
+        "type Post { title: String @search(by: [term]) status: String rank: String }",
+    )
+    .unwrap();
+    let resolver = SqliteResolver::new(storage, "default");
+    let search_fields = HashMap::from([("title".to_string(), vec!["term".to_string()])]);
+    let create = |title: &str, status: &str, rank: String| {
+        let text = |s: &str| async_graphql::Value::String(s.to_string());
+        let fields = HashMap::from([
+            ("title".to_string(), text(title)),
+            ("status".to_string(), text(status)),
+            ("rank".to_string(), text(&rank)),
+        ]);
+        resolver
+            .create_node("Post", fields, &[], &[], &search_fields, None)
+            .unwrap()
+            .to_string()
+    };
+    // Equal scores, so relevance order is creation order. "live" is late in
+    // that order, so finding it means reading past many rejected matches.
+    let uids: Vec<String> = (0..MATCHES)
+        .map(|i| {
+            let status = if i >= 290 { "live" } else { "old" };
+            create("needle", status, format!("{:03}", MATCHES - i))
+        })
+        .collect();
+    create("hay", "live", "000".to_string());
+
+    let run = |args: String| {
+        let (schema, resolver) = (&schema, resolver.clone());
+        async move {
+            let query = format!("{{ queryPost({args}) {{ uid }} }}");
+            let response = schema.execute_with_resolver(&query, Box::new(resolver)).await;
+            let json: Value = serde_json::from_str(&response).unwrap();
+            assert!(json.get("errors").is_none(), "{json}");
+            json["data"]["queryPost"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["uid"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let text = r#"title: { allofterms: "needle" }"#;
+
+    assert_eq!(run(format!("filter: {{ {text} }}")).await, uids, "no page size");
+    assert_eq!(
+        run(format!("filter: {{ {text} }}, first: 10, offset: 100")).await,
+        uids[100..110]
+    );
+    assert_eq!(
+        run(format!("filter: {{ {text} }}, first: 10, after: \"{}\"", uids[199])).await,
+        uids[200..210]
+    );
+    assert!(run(format!("filter: {{ {text} }}, first: 0")).await.is_empty());
+
+    // Indexed equality, and `ne`, which can only be checked row by row.
+    for status in [r#"status: { eq: "live" }"#, r#"status: { ne: "old" }"#] {
+        assert_eq!(
+            run(format!("filter: {{ {text}, {status} }}, first: 5, offset: 2")).await,
+            uids[292..297],
+            "{status}"
+        );
+    }
+
+    // Sorting must not bring back rows that do not match the text.
+    let mut by_rank = uids.clone();
+    by_rank.reverse();
+    assert_eq!(
+        run(format!("filter: {{ {text} }}, sort: {{ rank: ASC }}")).await,
+        by_rank
+    );
+    assert_eq!(
+        run(format!("filter: {{ {text} }}, sort: {{ rank: ASC }}, first: 3, offset: 1")).await,
+        by_rank[1..4]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_search_counts_past_ten_thousand() {
+    use std::collections::HashMap;
+    use vardadb::engine::resolver::Resolver;
+    use vardadb::server::bulk_ingest::BulkRecord;
+
+    const ROWS: usize = 10_050;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(Storage::new(dir.path(), None).unwrap());
+    let schema = Schema::load_from_sdl("type Post { title: String @search(by: [term]) }").unwrap();
+    let resolver = SqliteResolver::new(storage, "default");
+    let records: Vec<BulkRecord> = (1..=ROWS as u64)
+        .map(|uid| BulkRecord {
+            type_name: "Post".to_string(),
+            uid: Some(uid),
+            fields: HashMap::from([("title".to_string(), "needle".into())]),
+        })
+        .collect();
+    resolver
+        .batch_create_nodes(&records, &schema.type_metadata)
+        .unwrap();
+    let terms = async_graphql::indexmap::IndexMap::from([(
+        async_graphql::Name::new("allofterms"),
+        async_graphql::Value::String("needle".to_string()),
+    )]);
+    let filter = HashMap::from([("title".to_string(), async_graphql::Value::Object(terms))]);
+    assert_eq!(
+        resolver.count_nodes("Post", filter, &[], None, &HashMap::new()),
+        ROWS
+    );
+}

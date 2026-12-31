@@ -103,6 +103,80 @@ impl LimitOperator {
     }
 }
 
+/// Fetches only as many ranked text matches as a page needs.
+///
+/// Wraps a whole `source -> residual filter -> offset -> limit` pipeline. How
+/// many matches the residual filter rejects is unknown up front, so this runs
+/// the pipeline with a small [`ExecContext::search_limit`] and repeats it with
+/// a larger one while the page is short and the source has more matches.
+///
+/// Only valid for pipelines whose output depends on a prefix of the ranking:
+/// not with an explicit sort, a cursor, or rankings fused from several scans.
+pub struct GrowingLimitOperator {
+    input: Box<dyn ExecOperator>,
+    page: usize,
+    initial: usize,
+}
+
+impl GrowingLimitOperator {
+    const HEADROOM: usize = 4;
+
+    /// `page` is the pipeline's own limit; `offset` rows are skipped before it.
+    pub fn boxed(input: Box<dyn ExecOperator>, page: usize, offset: usize) -> Box<dyn ExecOperator> {
+        let initial = page
+            .saturating_add(offset)
+            .saturating_mul(Self::HEADROOM)
+            .max(1);
+        Box::new(GrowingLimitOperator {
+            input,
+            page,
+            initial,
+        })
+    }
+}
+
+impl ExecOperator for GrowingLimitOperator {
+    fn kind(&self) -> OperatorKind {
+        OperatorKind::Limit
+    }
+
+    fn detail(&self) -> String {
+        format!("growing_limit(page={}, initial={})", self.page, self.initial)
+    }
+
+    fn cardinality(&self) -> CardinalityHint {
+        self.input.cardinality()
+    }
+
+    fn output_ordering(&self) -> OutputOrdering {
+        self.input.output_ordering()
+    }
+
+    fn children(&self) -> Vec<&dyn ExecOperator> {
+        vec![self.input.as_ref()]
+    }
+
+    fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
+        let outer = ctx.search_limit;
+        let mut limit = self.initial;
+        let result = loop {
+            ctx.search_limit = Some(limit);
+            ctx.search_truncated = false;
+            let result = self.input.execute(ctx);
+            let FlowResult::Rows(batches) = &result else {
+                break result;
+            };
+            let rows: usize = batches.iter().map(|b| b.len()).sum();
+            if rows >= self.page || !ctx.search_truncated {
+                break result;
+            }
+            limit = limit.saturating_mul(16);
+        };
+        ctx.search_limit = outer;
+        result
+    }
+}
+
 impl CursorSkipOperator {
     fn execute_inner(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
         let start = std::time::Instant::now();

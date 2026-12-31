@@ -225,10 +225,7 @@ impl<'a> PlannerIndexAccess for SqliteRuntime<'a> {
             FilterOp::AnyOfText => ("fulltext", false),
             _ => return Ok(vec![]),
         };
-        // Keep unpaginated planner probes bounded. The ranked resolver streams
-        // FTS rows and retains at most this many type-correct matches, so a
-        // missing GraphQL `first` cannot request an unbounded result buffer.
-        let k = limit.unwrap_or(10_000);
+        let k = limit.unwrap_or(usize::MAX);
         let rows = self.resolver.search_text_bm25_for_type(
             query,
             field,

@@ -143,7 +143,7 @@ pub trait PlannerIndexAccess {
         limit: Option<usize>,
     ) -> anyhow::Result<Vec<(EntityId, f64)>> {
         const RRF_K: f64 = 60.0;
-        let k = limit.unwrap_or(10_000);
+        let k = limit.unwrap_or(usize::MAX);
         let mut acc: HashMap<u64, (f64, EntityId)> = HashMap::new();
         for spec in specs {
             let op = match (spec.strategy.as_str(), spec.require_all) {
@@ -184,7 +184,7 @@ pub trait PlannerIndexAccess {
         limit: Option<usize>,
     ) -> anyhow::Result<Vec<(EntityId, f64)>> {
         const RRF_K: f64 = 60.0;
-        let k = limit.unwrap_or(10_000);
+        let k = limit.unwrap_or(usize::MAX);
         let mut acc: HashMap<u64, (f64, EntityId)> = HashMap::new();
         for spec in specs {
             let op = match (spec.strategy.as_str(), spec.require_all) {

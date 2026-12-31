@@ -44,7 +44,7 @@ pub use control_flow::{
 pub use recursion::{RecurseGoal, RecurseOperator, RECURSION_LIMIT};
 pub use builder::{build_count_pipeline, build_relation_pipeline, build_scan_pipeline, BuiltPipeline};
 pub use filter::{compile_filter, count_conditions, CompiledFilter, FilterOperator};
-pub use pagination::{CursorSkipOperator, LimitOperator, OffsetOperator};
+pub use pagination::{CursorSkipOperator, GrowingLimitOperator, LimitOperator, OffsetOperator};
 pub use relation::{CosineRerankOperator, RelatedIdsSource};
 pub use sort::{compare_stored, SortOperator};
 pub use source::{
@@ -289,6 +289,12 @@ pub struct ExecContext<'a> {
     /// enabling lazy `_snippet` resolution; handed to the request-scoped
     /// cache after pipeline execution. First writer wins.
     pub snippet_ctx: Option<crate::engine::resolver::SnippetContext>,
+    /// How many ranked matches text sources should fetch, set by
+    /// [`GrowingLimitOperator`]. `None` fetches every match.
+    pub search_limit: Option<usize>,
+    /// Set by a text source that stopped at `search_limit`, meaning there may
+    /// be further matches.
+    pub search_truncated: bool,
     depth: usize,
 }
 
@@ -301,6 +307,8 @@ impl<'a> ExecContext<'a> {
             explain: ExplainCapture::new(enabled),
             scores: std::collections::HashMap::new(),
             snippet_ctx: None,
+            search_limit: None,
+            search_truncated: false,
             depth: 0,
         }
     }
@@ -319,6 +327,8 @@ impl<'a> ExecContext<'a> {
             explain: ExplainCapture::new(explain),
             scores: std::collections::HashMap::new(),
             snippet_ctx: None,
+            search_limit: None,
+            search_truncated: false,
             depth: 0,
         }
     }

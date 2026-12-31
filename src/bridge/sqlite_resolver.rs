@@ -962,7 +962,7 @@ impl SqliteResolver {
              ORDER BY f.rank, CASE WHEN CAST(f.uid AS INTEGER) < 0 THEN 1 ELSE 0 END, \
              CAST(f.uid AS INTEGER) LIMIT ?4"
         );
-        let mut best = Vec::with_capacity(k);
+        let mut best = Vec::new();
         if let Ok(mut stmt) = conn.prepare(&sql) {
             if let Ok(rows) = stmt.query_map(
                 rusqlite::params![fts_query, index_field, type_name, k as i64],
@@ -1152,7 +1152,8 @@ impl SqliteResolver {
             // Weight only the text column: a UID match must not affect relevance.
             let sql = format!(
                 "SELECT uid, bm25({table}, 0.0, 0.0, 1.0) AS score FROM {table} \
-                 WHERE {table} MATCH ?1 AND field = ?2 ORDER BY score LIMIT ?3"
+                 WHERE {table} MATCH ?1 AND field = ?2 \
+                 ORDER BY score, length(uid), uid LIMIT ?3"
             );
             let mut stmt = conn.prepare(&sql).map_err(|error| {
                 anyhow::anyhow!(

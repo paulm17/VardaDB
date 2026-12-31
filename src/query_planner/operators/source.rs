@@ -199,6 +199,14 @@ impl ExecOperator for PredicatePushdownSource {
     }
 }
 
+/// The tighter of an operator's own limit and the context's `search_limit`.
+fn text_limit(own: Option<usize>, ctx: &ExecContext) -> Option<usize> {
+    match (own, ctx.search_limit) {
+        (Some(own), Some(shared)) => Some(own.min(shared)),
+        (own, shared) => own.or(shared),
+    }
+}
+
 /// BM25 text search over the FTS tables. Results arrive in relevance order.
 pub struct TextBM25Scan {
     pub type_name: String,
@@ -249,17 +257,19 @@ impl ExecOperator for ScopedTextBM25Scan {
             FlowResult::Continue => return FlowResult::Rows(Vec::new()),
             other => return other.map_rows(|_| Vec::new()),
         };
+        let limit = text_limit(self.limit, ctx);
         let scored = match ctx.runtime.text_search_scoped(
             &self.type_name,
             &self.field,
             self.op,
             &self.query,
             &candidates,
-            self.limit,
+            limit,
         ) {
             Ok(rows) => rows,
             Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
         };
+        ctx.search_truncated |= limit.is_some_and(|limit| scored.len() >= limit);
         for (id, score) in &scored {
             ctx.scores.insert(id.uid, *score);
         }
@@ -339,16 +349,18 @@ impl ExecOperator for TextBM25Scan {
     }
     fn execute(&self, ctx: &mut ExecContext) -> FlowResult<Vec<RowBatch>> {
         let start = std::time::Instant::now();
+        let limit = text_limit(self.limit, ctx);
         let scored = match ctx.runtime.text_search(
             &self.type_name,
             &self.field,
             self.op.clone(),
             &self.query,
-            self.limit,
+            limit,
         ) {
             Ok(scored) => scored,
             Err(e) => return FlowResult::Error(PlannerError::Storage(e.to_string())),
         };
+        ctx.search_truncated |= limit.is_some_and(|limit| scored.len() >= limit);
         for (id, score) in &scored {
             ctx.scores.insert(id.uid, *score);
         }

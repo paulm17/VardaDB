@@ -25,7 +25,7 @@ use crate::engine::resolver::QueryTypeMetadata;
 use crate::query_planner::ir::{FieldSegment, FilterOp, LogicalFilter};
 use crate::query_planner::operators::filter::FilterOperator;
 use crate::query_planner::operators::pagination::{
-    CursorSkipOperator, LimitOperator, OffsetOperator,
+    CursorSkipOperator, GrowingLimitOperator, LimitOperator, OffsetOperator,
 };
 use crate::query_planner::operators::sort::SortOperator;
 use crate::query_planner::operators::source::{
@@ -56,7 +56,6 @@ fn text_search_op(
     strategy: &str,
     query: &str,
     require_all: bool,
-    k: usize,
 ) -> TextBM25Scan {
     let op = match (strategy, require_all) {
         ("term", true) => FilterOp::AllOfTerms,
@@ -64,9 +63,7 @@ fn text_search_op(
         ("fulltext", true) => FilterOp::AllOfText,
         _ => FilterOp::AnyOfText,
     };
-    let mut scan = TextBM25Scan::new(type_name, field, op, query);
-    scan.limit = Some(k);
-    scan
+    TextBM25Scan::new(type_name, field, op, query)
 }
 
 enum BaseSource {
@@ -214,6 +211,9 @@ fn primary_spec(specs: &[TextQuerySpec]) -> &TextQuerySpec {
         })
 }
 
+/// `k` bounds vector and hybrid searches. Text sources are unlimited here:
+/// a fixed cut before residual filters, offsets or counting loses matches.
+/// [`GrowingLimitOperator`] keeps single pages cheap instead.
 #[allow(clippy::too_many_arguments)]
 fn build_base_source(
     db_name: &str,
@@ -270,7 +270,6 @@ fn build_base_source(
                             &spec.strategy,
                             &spec.query,
                             spec.require_all,
-                            k,
                         )
                         .op,
                         query: spec.query.clone(),
@@ -308,7 +307,6 @@ fn build_base_source(
                             &spec.strategy,
                             &spec.query,
                             spec.require_all,
-                            k,
                         )
                         .op,
                         query: spec.query.clone(),
@@ -326,7 +324,6 @@ fn build_base_source(
                         &spec.strategy,
                         &spec.query,
                         spec.require_all,
-                        k,
                     )),
                     "text_bm25",
                 )
@@ -336,7 +333,7 @@ fn build_base_source(
             let search: Box<dyn ExecOperator> = Box::new(MultiTextScan {
                 type_name: type_name.to_string(),
                 specs: text_specs.to_vec(),
-                limit: if scoped_plan.is_some() { None } else { Some(k) },
+                limit: None,
             });
             if let Some(plan) = scoped_plan.filter(|plan| plan.source.kind() != "full_type_scan") {
                 let constraints = build_source_tree(type_name, &plan.source)
@@ -448,7 +445,11 @@ pub fn build_scan_pipeline(
     // other execution whenever a sort was requested. A successful probe is
     // authoritative even when it returns zero rows; only a missing index
     // falls through to the general chain.
-    if !keys.is_empty()
+    //
+    // Not for text searches: this source replaces the text scan, and residual
+    // filters do not re-check text, so unmatched rows would be returned.
+    if text_specs.is_empty()
+        && !keys.is_empty()
         && keys[0]
             .path
             .segments
@@ -503,16 +504,22 @@ pub fn build_scan_pipeline(
     // streamed the type prefix range WITHOUT sorting: no narrowing plan and no
     // sort keys. When a sort was requested but the ordered probe failed,
     // legacy's tail applied positional keep-all-if-absent semantics instead.
+    let mut root = finish_chain(
+        source,
+        residual,
+        &keys,
+        after,
+        offset,
+        first,
+        planned_full_scan && keys.is_empty(),
+    );
+    if let (Some(page), None, None, [_]) = (first, near_vector, after, text_specs) {
+        if keys.is_empty() {
+            root = GrowingLimitOperator::boxed(root, page, offset.unwrap_or(0));
+        }
+    }
     BuiltPipeline {
-        root: finish_chain(
-            source,
-            residual,
-            &keys,
-            after,
-            offset,
-            first,
-            planned_full_scan && keys.is_empty(),
-        ),
+        root,
         shape,
         used_candidates,
         plan: kept_plan,

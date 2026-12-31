@@ -508,7 +508,11 @@ mod tests {
 
     #[test]
     fn test_server_config_generation_and_inheritance() {
-        // ── Scenario 1: no inherited config → defaults with embedding on ──
+        // ── Scenario 1: nothing inherited → defaults with embedding on ──
+        // An empty explicit config stops discovery from picking up a real
+        // `../mlx-rs/config.toml` on the developer's machine.
+        let empty = tempfile::NamedTempFile::new().unwrap();
+        std::env::set_var("MLX_RS_CONFIG", empty.path());
         let config = test_config(
             "ChristianAzinn/mxbai-embed-large-v1-gguf/mxbai-embed-large-v1.Q8_0.gguf",
             8080,

@@ -24,6 +24,8 @@ async fn test_schema_application_flow() {
     config.server.port = port;
     config.server.storage_path = data_dir.path().to_str().unwrap().to_string();
     config.server.is_mcp = false;
+    // Startup otherwise waits up to 10s for a model server this test never uses.
+    config.llm.provider = "none".to_string();
 
     // 2. Spawn Server
     let server_handle = tokio::spawn(async move {
